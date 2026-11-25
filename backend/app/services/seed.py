@@ -1,0 +1,223 @@
+from __future__ import annotations
+
+from io import BytesIO
+
+from docx import Document as DocxDocument
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.application.contract_service import ContractService
+from app.config import Settings
+from app.models import Contract, Rule, User
+from app.rules.defaults import DEFAULT_RULES
+
+
+USERS = [
+    {
+        "id": "user-submitter",
+        "name": "林知夏",
+        "role": "submitter",
+        "title": "业务提交人",
+        "initials": "林",
+        "color": "#2c5d8f",
+    },
+    {
+        "id": "user-legal",
+        "name": "周砚",
+        "role": "legal",
+        "title": "法务审阅人",
+        "initials": "周",
+        "color": "#0f5e56",
+    },
+    {
+        "id": "user-admin",
+        "name": "陈衡",
+        "role": "admin",
+        "title": "合同管理员",
+        "initials": "陈",
+        "color": "#c14e33",
+    },
+]
+
+
+def seed_reference_data(db: Session) -> None:
+    for item in USERS:
+        if db.get(User, item["id"]) is None:
+            db.add(User(**item))
+
+    existing_codes = set(db.scalars(select(Rule.code)))
+    for index, item in enumerate(DEFAULT_RULES):
+        if item["code"] in existing_codes:
+            continue
+        db.add(
+            Rule(
+                id=f"rule_{item['code'].lower().replace('-', '_')}",
+                code=item["code"],
+                contract_type=item["contract_type"],
+                name=item["name"],
+                category=item["category"],
+                severity=item["severity"],
+                description=item["description"],
+                suggestion=item["suggestion"],
+                approver_role=item["approver_role"],
+                active=True,
+                config=item["config"],
+                sort_order=item["sort_order"] or index,
+            )
+        )
+    db.commit()
+
+
+def _docx_bytes(text: str) -> bytes:
+    document = DocxDocument()
+    for line in text.strip().splitlines():
+        document.add_paragraph(line)
+    buffer = BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
+
+
+NDA_V1 = """
+保密协议
+甲方：上海启明科技有限公司
+乙方：北京远山数据有限公司
+鉴于双方拟就企业数据治理项目开展合作，双方同意就保密事项作出约定。
+第一条 保密信息
+保密信息指一方以书面、口头、电子或其他方式向另一方披露的一切商业、技术、财务和经营信息。
+第二条 保密期限
+本协议项下保密义务的保密期限为八年。
+第三条 保密义务
+仅乙方承担本协议项下的保密义务，未经甲方书面同意，不得向任何第三方披露。
+第四条 违约后果
+乙方违反保密义务的，甲方有权要求乙方赔偿全部损失。
+第五条 争议解决
+因本协议产生的争议，双方应友好协商；协商不成的，提交甲方所在地有管辖权的法院处理。
+""".strip()
+
+NDA_V2 = """
+双向保密协议
+甲方：上海启明科技有限公司
+乙方：北京远山数据有限公司
+第一条 保密信息
+保密信息指一方在本项目合作中向另一方披露并明确标注为保密的信息，包括技术资料、报价、系统架构和经营数据。
+第二条 保密期限
+保密期限为三年，自本协议生效之日起算。
+第三条 例外与返还
+已进入公众领域、接收方已合法持有或独立开发的信息不属于保密信息。合作终止后，接收方应按披露方要求返还或销毁保密资料。
+第四条 人员与救济
+接收方可向确有知悉必要的员工、顾问和关联方披露保密信息，但应施加同等保密义务。违反保密义务的，应承担损失赔偿，披露方有权申请禁令或临时措施。
+第五条 适用法律
+本协议适用中华人民共和国法律。
+生效日期：2026年1月1日；有效期至2028年12月31日。
+""".strip()
+
+PROCUREMENT_TEXT = """
+采购合同
+甲方：上海启明科技有限公司
+乙方：江南精密制造有限公司
+第一条 合同标的
+乙方向甲方供应精密传感器组件，合同金额：人民币1,280,000元。
+第二条 付款
+甲方应在收到发票后90日内支付货款，乙方应先完成全部交付。
+第三条 合同期限
+本合同有效期一年。期限届满前60日，任何一方未书面通知不续约的，本合同自动续期一年。
+第四条 责任
+供应商对其交付产品承担无限责任，并应赔偿甲方因此遭受的全部损失。
+第五条 售后服务
+乙方提供一年质保，并在收到通知后48小时内响应。
+第六条 争议解决
+因本合同产生的争议，双方应友好协商；协商不成的，提交甲方所在地法院处理。
+""".strip()
+
+SERVICE_TEXT = """
+技术服务合同
+甲方：上海启明科技有限公司
+乙方：北京远山数据有限公司
+第一条 服务范围
+乙方提供企业数据平台运维服务，服务水平应达到99.9%可用性，一级故障响应时间为30分钟。
+第二条 服务费与付款
+合同总金额为人民币480,000元，甲方在验收后30日内支付服务费。
+第三条 责任上限
+乙方累计赔偿责任不超过合同总金额，但保密违约和故意、重大过失不受该上限限制。
+第四条 数据与知识产权
+乙方应遵守数据安全和个人信息保护要求，定制成果的知识产权归甲方所有。
+第五条 分包与保密
+未经甲方书面同意，乙方不得分包。乙方应履行保密义务，合同终止后返还或删除甲方资料。
+第六条 终止
+甲方可提前30日书面通知解除合同，乙方应提供不少于15日的过渡协助。
+第七条 适用法律
+本合同适用中华人民共和国法律。
+""".strip()
+
+
+def seed_demo_contracts(db: Session, settings: Settings) -> None:
+    if db.scalar(select(Contract.id).limit(1)) is not None:
+        return
+    submitter = db.get(User, "user-submitter")
+    legal = db.get(User, "user-legal")
+    if submitter is None or legal is None:
+        return
+
+    service = ContractService(db, settings)
+    nda = service.create_contract(
+        actor=submitter,
+        content=_docx_bytes(NDA_V1),
+        filename="企业数据治理项目保密协议-v1.docx",
+        mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        title="企业数据治理项目保密协议",
+        contract_type_hint="NDA",
+    )
+    nda = service.add_version(
+        contract_id=nda.id,
+        actor=submitter,
+        content=_docx_bytes(NDA_V2),
+        filename="企业数据治理项目保密协议-v2.docx",
+        mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        title=None,
+        contract_type_hint="NDA",
+    )
+    nda = service.submit_for_review(
+        nda.id,
+        submitter,
+        "第二轮修订已补充双向义务、保密例外和资料返还机制，请审阅。",
+    )
+    service.decide(
+        nda.id,
+        legal,
+        "RETURNED",
+        "责任上限条款仍未明确，且保密期限的起算方式需要补充。请修订后重新提交。",
+    )
+
+    procurement = service.create_contract(
+        actor=submitter,
+        content=_docx_bytes(PROCUREMENT_TEXT),
+        filename="精密传感器组件采购合同.docx",
+        mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        title="精密传感器组件采购合同",
+        contract_type_hint="PROCUREMENT",
+    )
+    service.submit_for_review(
+        procurement.id,
+        submitter,
+        "供应商已确认交付计划，请法务优先审阅责任与续约条款。",
+    )
+
+    service_contract = service.create_contract(
+        actor=submitter,
+        content=_docx_bytes(SERVICE_TEXT),
+        filename="企业数据平台运维服务合同.docx",
+        mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        title="企业数据平台运维服务合同",
+        contract_type_hint="SERVICE",
+    )
+    service_contract = service.submit_for_review(
+        service_contract.id,
+        submitter,
+        "年度运维服务续签，服务指标和数据保护条款已完成确认。",
+    )
+    service.decide(
+        service_contract.id,
+        legal,
+        "APPROVED",
+        "核心条款与标准模板一致，同意签署。",
+    )

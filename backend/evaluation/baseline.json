@@ -1,0 +1,80 @@
+{
+  "name": "contract-review-baseline-v1",
+  "description": "MVP deterministic regression set for supported contract types.",
+  "cases": [
+    {
+      "id": "nda-risky-01",
+      "title": "高风险单向保密协议",
+      "contract_type_hint": "NDA",
+      "text": "保密协议\n甲方：上海启明科技有限公司\n乙方：北京远山数据有限公司\n第一条 保密信息\n保密信息指一方以书面、口头或电子方式向另一方披露的一切商业、技术和经营信息。\n第二条 保密期限\n本协议项下保密期限为十年。\n第三条 单方义务\n仅乙方承担保密义务。\n第四条 争议解决\n因本协议产生的争议由双方协商解决，协商不成的，提交甲方所在地法院处理。",
+      "expected": {
+        "contract_type": "NDA",
+        "fields": {
+          "contract_type": "保密协议"
+        },
+        "risk_codes": [
+          "NDA-TERM",
+          "NDA-RETURN",
+          "NDA-EXCEPTIONS",
+          "NDA-MUTUAL",
+          "NDA-REP",
+          "NDA-LAW",
+          "NDA-REMEDY"
+        ]
+      }
+    },
+    {
+      "id": "nda-clean-01",
+      "title": "双向保密协议",
+      "contract_type_hint": "NDA",
+      "text": "双向保密协议\n甲方：上海启明科技有限公司\n乙方：北京远山数据有限公司\n第一条 保密信息\n保密信息指一方在本项目合作中向另一方披露并明确标注为保密的信息，包括技术资料、报价和经营数据。\n第二条 保密期限\n保密期限为三年，自本协议生效之日起算。\n第三条 例外与返还\n已进入公众领域、一方已合法持有或独立开发的信息不属于保密信息。合作终止后，接收方应按披露方要求返还或销毁保密资料。\n第四条 人员与救济\n接收方可将保密信息提供给确有知悉必要的员工和顾问，但应施加同等保密义务。违反保密义务的，应承担损失赔偿，披露方有权申请禁令。\n第五条 适用法律\n本协议适用中华人民共和国法律。\n生效日期：2026年1月1日；有效期至2028年12月31日。",
+      "expected": {
+        "contract_type": "NDA",
+        "fields": {
+          "contract_type": "保密协议",
+          "effective_date": "2026-01-01",
+          "expiry_date": "2028-12-31"
+        },
+        "risk_codes": []
+      }
+    },
+    {
+      "id": "proc-risky-01",
+      "title": "付款与续约风险采购合同",
+      "contract_type_hint": "PROCUREMENT",
+      "text": "采购合同\n甲方：上海启明科技有限公司\n乙方：江南精密制造有限公司\n第一条 合同价款\n合同金额：人民币120,000元。\n第二条 付款\n甲方应在收到发票后90日内支付货款。\n第三条 期限\n本合同有效期一年。期限届满前90日，任何一方未书面通知不续约的，本合同自动续期一年。\n第四条 责任\n供应商对其交付产品承担无限责任。\n第五条 争议解决\n双方应友好协商解决争议。",
+      "expected": {
+        "contract_type": "PROCUREMENT",
+        "fields": {
+          "contract_type": "采购合同",
+          "amount": 120000
+        },
+        "risk_codes": [
+          "PROC-LIABILITY",
+          "PROC-PAYMENT",
+          "PROC-ACCEPTANCE",
+          "PROC-AUTO-RENEWAL",
+          "PROC-TERMINATION",
+          "PROC-WARRANTY",
+          "PROC-LAW",
+          "PROC-DATA",
+          "PROC-IP"
+        ]
+      }
+    },
+    {
+      "id": "service-clean-01",
+      "title": "完整技术服务合同",
+      "contract_type_hint": "SERVICE",
+      "text": "技术服务合同\n甲方：上海启明科技有限公司\n乙方：北京远山数据有限公司\n第一条 服务范围\n乙方提供系统运维服务，服务水平应达到 99.9% 可用性，故障响应时间为 30 分钟。\n第二条 付款\n甲方在验收后30日内支付服务费。\n第三条 责任\n乙方累计赔偿责任不超过合同总金额。\n第四条 数据与知识产权\n乙方应遵守数据安全要求，定制成果的知识产权归甲方所有。\n第五条 分包与保密\n未经甲方书面同意，乙方不得分包。乙方应履行保密义务，合同终止后返还或删除甲方资料。\n第六条 终止\n甲方可提前30日书面通知解除合同。\n第七条 适用法律\n本合同适用中华人民共和国法律。\n生效日期：2026年2月1日；有效期至2027年1月31日。",
+      "expected": {
+        "contract_type": "SERVICE",
+        "fields": {
+          "contract_type": "服务合同",
+          "effective_date": "2026-02-01"
+        },
+        "risk_codes": []
+      }
+    }
+  ]
+}

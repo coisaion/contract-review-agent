@@ -1,0 +1,6 @@
+{
+  "min_field_accuracy": 0.9,
+  "min_finding_precision": 0.9,
+  "min_finding_recall": 0.9,
+  "min_finding_f1": 0.9
+}
