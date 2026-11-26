@@ -13,6 +13,9 @@ import {
 import { DECISION_LABELS, RISK_STATUS_LABELS } from "../lib/format";
 import { Modal } from "./UI";
 
+const MAX_UPLOAD_MB = 20;
+const MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024;
+
 export function UploadDialog({ open, onClose, onSubmit, mode = "create", contract }) {
   const [title, setTitle] = useState("");
   const [contractType, setContractType] = useState("auto");
@@ -38,6 +41,10 @@ export function UploadDialog({ open, onClose, onSubmit, mode = "create", contrac
       setError("仅支持 PDF 与 DOCX 文件。");
       return;
     }
+    if (candidate.size > MAX_UPLOAD_BYTES) {
+      setError(`文件大小不能超过 ${MAX_UPLOAD_MB} MB。`);
+      return;
+    }
     setFile(candidate);
     setError("");
   }
@@ -46,6 +53,10 @@ export function UploadDialog({ open, onClose, onSubmit, mode = "create", contrac
     event.preventDefault();
     if (!file) {
       setError("请选择需要上传的合同文件。");
+      return;
+    }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setError(`文件大小不能超过 ${MAX_UPLOAD_MB} MB。`);
       return;
     }
     setBusy(true);
@@ -120,7 +131,7 @@ export function UploadDialog({ open, onClose, onSubmit, mode = "create", contrac
               <span className="drop-icon"><UploadCloud size={25} /></span>
               <span>
                 <strong>拖入合同，或点击选择文件</strong>
-                <small>支持文字型 PDF 与 DOCX，单文件不超过 20 MB</small>
+                <small>支持文字型 PDF 与 DOCX，单文件不超过 {MAX_UPLOAD_MB} MB</small>
               </span>
             </>
           )}

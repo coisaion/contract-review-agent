@@ -2,11 +2,20 @@ from __future__ import annotations
 
 import math
 import re
+import time
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
 import fitz
 from docx import Document
+
+from app.parsers.ocr import (
+    OcrError,
+    OcrTimeoutError,
+    ocr_image_bytes,
+    ocr_image_bytes_hard_timeout,
+)
 
 
 class DocumentParseError(ValueError):
@@ -22,6 +31,9 @@ class ParsedDocument:
     pages: list[dict]
     full_text: str
     clauses: list[dict]
+    ocr_confidence: float | None = None
+    ocr_page_count: int = 0
+    warnings: list[str] | None = None
 
 
 CLAUSE_HEADING_RE = re.compile(
@@ -33,6 +45,12 @@ CLAUSE_HEADING_RE = re.compile(
     r")\s*$"
 )
 SENTENCE_RE = re.compile(r"[^。；;\n]{2,}?(?:[。；;]|$)")
+DOCX_PAGE_CHAR_LIMIT = 2200
+
+
+def _check_deadline(deadline: float | None) -> None:
+    if deadline is not None and time.monotonic() > deadline:
+        raise DocumentParseError("文档处理超时")
 
 
 def _normalise_text(text: str) -> str:
@@ -63,6 +81,23 @@ def _page_for_text(pages: list[dict], text: str) -> int:
     return 1
 
 
+def _split_long_paragraph(text: str, limit: int = DOCX_PAGE_CHAR_LIMIT) -> list[str]:
+    if len(text) <= limit:
+        return [text]
+    chunks: list[str] = []
+    remaining = text
+    while len(remaining) > limit:
+        window = remaining[:limit]
+        split_at = max(window.rfind(mark) for mark in ("。", "；", "\n", "，"))
+        if split_at < int(limit * 0.55):
+            split_at = limit - 1
+        chunks.append(remaining[: split_at + 1])
+        remaining = remaining[split_at + 1 :]
+    if remaining:
+        chunks.append(remaining)
+    return chunks
+
+
 def _split_docx_pages(paragraphs: list[str]) -> list[dict]:
     if not paragraphs:
         return [{"page": 1, "text": ""}]
@@ -72,39 +107,80 @@ def _split_docx_pages(paragraphs: list[str]) -> list[dict]:
     current_chars = 0
     page_no = 1
     for paragraph in paragraphs:
-        if current and current_chars + len(paragraph) > 2200:
-            pages.append({"page": page_no, "text": "\n".join(current).strip()})
-            page_no += 1
-            current = []
-            current_chars = 0
-        current.append(paragraph)
-        current_chars += len(paragraph) + 1
+        for segment in _split_long_paragraph(paragraph):
+            if current and current_chars + len(segment) > DOCX_PAGE_CHAR_LIMIT:
+                pages.append({"page": page_no, "text": "\n".join(current).strip()})
+                page_no += 1
+                current = []
+                current_chars = 0
+            current.append(segment)
+            current_chars += len(segment) + 1
     if current:
         pages.append({"page": page_no, "text": "\n".join(current).strip()})
     return pages
 
 
-def _extract_docx(path: Path) -> tuple[list[dict], str]:
-    document = Document(path)
+def _extract_docx(
+    path: Path,
+    *,
+    max_uncompressed_bytes: int = 100 * 1024 * 1024,
+    max_members: int = 2000,
+    deadline: float | None = None,
+) -> tuple[list[dict], str]:
+    _check_deadline(deadline)
+    try:
+        with zipfile.ZipFile(path) as archive:
+            members = archive.infolist()
+            if len(members) > max_members:
+                raise DocumentParseError("DOCX 内部文件数量超过安全上限")
+            uncompressed_size = sum(item.file_size for item in members)
+            if uncompressed_size > max_uncompressed_bytes:
+                raise DocumentParseError("DOCX 解压后体积超过安全上限")
+    except zipfile.BadZipFile as exc:
+        raise DocumentParseError("DOCX 文件已损坏或无法读取") from exc
+    try:
+        document = Document(path)
+    except Exception as exc:
+        raise DocumentParseError("DOCX 文件已损坏或无法读取") from exc
     paragraphs: list[str] = []
-    for paragraph in document.paragraphs:
-        text = _normalise_text(paragraph.text)
-        if text:
-            paragraphs.append(text)
-    for table in document.tables:
-        for row in table.rows:
-            cells = [_normalise_text(cell.text) for cell in row.cells if cell.text.strip()]
-            if cells:
-                paragraphs.append(" | ".join(cells))
+    try:
+        for paragraph in document.paragraphs:
+            _check_deadline(deadline)
+            text = _normalise_text(paragraph.text)
+            if text:
+                paragraphs.append(text)
+        for table in document.tables:
+            for row in table.rows:
+                _check_deadline(deadline)
+                cells = [_normalise_text(cell.text) for cell in row.cells if cell.text.strip()]
+                if cells:
+                    paragraphs.append(" | ".join(cells))
+    except DocumentParseError:
+        raise
+    except Exception as exc:
+        raise DocumentParseError("DOCX 内容结构已损坏，无法解析") from exc
     if not paragraphs:
         raise DocumentParseError("DOCX 中没有可解析的文字")
+    _check_deadline(deadline)
     pages = _split_docx_pages(paragraphs)
     full_text = "\n\n".join(page["text"] for page in pages)
     return pages, full_text
 
 
-def _extract_pdf(path: Path) -> tuple[list[dict], str]:
+def _extract_pdf(
+    path: Path,
+    *,
+    ocr_enabled: bool = True,
+    min_chars: int = 20,
+    max_pages: int = 300,
+    max_ocr_pages: int = 100,
+    deadline: float | None = None,
+) -> tuple[list[dict], str, float | None, int, list[str]]:
     pages: list[dict] = []
+    warnings: list[str] = []
+    ocr_scores: list[float] = []
+    ocr_page_count = 0
+    ocr_attempted_pages = 0
     try:
         document = fitz.open(path)
     except Exception as exc:  # pragma: no cover - library-specific errors
@@ -113,16 +189,60 @@ def _extract_pdf(path: Path) -> tuple[list[dict], str]:
     try:
         if document.needs_pass:
             raise DocumentParseError("PDF 已加密，请先解除密码保护")
+        if document.page_count > max_pages:
+            raise DocumentParseError(f"PDF 页数超过安全上限（{max_pages} 页）")
         for index, page in enumerate(document, start=1):
+            _check_deadline(deadline)
             text = _normalise_text(page.get_text("text"))
-            pages.append({"page": index, "text": text})
+            ocr_confidence = None
+            ocr_applied = False
+            if len(text) < min_chars and ocr_enabled:
+                if ocr_attempted_pages >= max_ocr_pages:
+                    raise DocumentParseError(
+                        f"需 OCR 的页数超过安全上限（{max_ocr_pages} 页）"
+                    )
+                ocr_attempted_pages += 1
+                try:
+                    pixmap = page.get_pixmap(matrix=fitz.Matrix(2.2, 2.2), alpha=False)
+                    image_bytes = pixmap.tobytes("png")
+                    if deadline is None:
+                        result = ocr_image_bytes(image_bytes)
+                    else:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise OcrTimeoutError("OCR 单页处理超时")
+                        result = ocr_image_bytes_hard_timeout(image_bytes, remaining)
+                    if result.text.strip():
+                        text = _normalise_text(result.text)
+                        ocr_confidence = round(result.confidence, 3)
+                        ocr_scores.append(result.confidence)
+                        ocr_page_count += 1
+                        ocr_applied = True
+                    else:
+                        warnings.append(f"第 {index} 页 OCR 未识别出文字")
+                except OcrTimeoutError as exc:
+                    raise DocumentParseError(str(exc)) from exc
+                except OcrError as exc:
+                    warnings.append(f"第 {index} 页 OCR 失败：{exc}")
+            pages.append(
+                {
+                    "page": index,
+                    "text": text,
+                    "ocr_applied": ocr_applied,
+                    "ocr_confidence": ocr_confidence,
+                    "low_confidence": bool(
+                        ocr_confidence is not None and ocr_confidence < 0.72
+                    ),
+                }
+            )
     finally:
         document.close()
 
     if not pages or not any(page["text"] for page in pages):
-        raise DocumentParseError("PDF 未包含可提取文字；扫描件 OCR 暂不支持")
+        raise DocumentParseError("PDF 未包含可提取文字，OCR 也未识别出合同内容")
     full_text = "\n\n".join(page["text"] for page in pages)
-    return pages, full_text
+    confidence = round(sum(ocr_scores) / len(ocr_scores), 3) if ocr_scores else None
+    return pages, full_text, confidence, ocr_page_count, warnings
 
 
 def _fallback_clauses(full_text: str, pages: list[dict]) -> list[dict]:
@@ -211,19 +331,54 @@ def _guess_mime_type(filename: str, suffix: str) -> str:
     return "application/octet-stream"
 
 
-def parse_document(path: Path, filename: str, declared_mime: str | None = None) -> ParsedDocument:
+def parse_document(
+    path: Path,
+    filename: str,
+    declared_mime: str | None = None,
+    *,
+    ocr_enabled: bool = True,
+    ocr_min_chars: int = 20,
+    max_document_pages: int = 300,
+    max_ocr_pages: int = 100,
+    max_docx_uncompressed_mb: int = 100,
+    max_docx_members: int = 2000,
+    deadline: float | None = None,
+) -> ParsedDocument:
     suffix = path.suffix.lower() or Path(filename).suffix.lower()
     if suffix not in {".pdf", ".docx"}:
         raise DocumentParseError("仅支持 PDF 与 DOCX 文件")
 
     if suffix == ".pdf":
-        pages, full_text = _extract_pdf(path)
-        parse_mode = "PDF_TEXT"
+        pages, full_text, ocr_confidence, ocr_page_count, warnings = _extract_pdf(
+            path,
+            ocr_enabled=ocr_enabled,
+            min_chars=ocr_min_chars,
+            max_pages=max_document_pages,
+            max_ocr_pages=max_ocr_pages,
+            deadline=deadline,
+        )
+        if ocr_page_count == len(pages):
+            parse_mode = "PDF_OCR"
+        elif ocr_page_count > 0:
+            parse_mode = "PDF_MIXED"
+        else:
+            parse_mode = "PDF_TEXT"
     else:
-        pages, full_text = _extract_docx(path)
+        pages, full_text = _extract_docx(
+            path,
+            max_uncompressed_bytes=max_docx_uncompressed_mb * 1024 * 1024,
+            max_members=max_docx_members,
+            deadline=deadline,
+        )
         parse_mode = "DOCX_TEXT"
+        ocr_confidence = None
+        ocr_page_count = 0
+        warnings = []
 
     full_text = _normalise_text(full_text)
+    _check_deadline(deadline)
+    if len(pages) > max_document_pages:
+        raise DocumentParseError(f"文档页数超过安全上限（{max_document_pages} 页）")
     if len(full_text) < 20:
         raise DocumentParseError("合同文字过少，无法形成有效审阅结果")
     clauses = _split_clauses(full_text, pages)
@@ -236,6 +391,9 @@ def parse_document(path: Path, filename: str, declared_mime: str | None = None) 
         pages=pages,
         full_text=full_text,
         clauses=clauses,
+        ocr_confidence=ocr_confidence,
+        ocr_page_count=ocr_page_count,
+        warnings=warnings,
     )
 
 
@@ -253,6 +411,7 @@ def parse_plain_text(text: str, filename: str = "evaluation.txt") -> ParsedDocum
         pages=pages,
         full_text=normalised,
         clauses=clauses,
+        warnings=[],
     )
 
 

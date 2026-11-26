@@ -35,6 +35,12 @@ def update_rule(
     if rule is None:
         raise HTTPException(status_code=404, detail="规则不存在")
     changes = payload.model_dump(exclude_unset=True)
+    null_fields = [key for key, value in changes.items() if value is None]
+    if null_fields:
+        raise HTTPException(
+            status_code=422,
+            detail=f"以下字段不能为 null：{', '.join(sorted(null_fields))}",
+        )
     if not changes:
         raise HTTPException(status_code=400, detail="没有需要更新的字段")
     if "config" in changes:

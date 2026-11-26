@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
+  BellRing,
+  CalendarClock,
   Check,
   CheckCircle2,
   ChevronLeft,
@@ -10,12 +12,15 @@ import {
   CircleDot,
   Clock3,
   Download,
+  FileDown,
   FileClock,
   FileDiff,
   FileUp,
   GitCompareArrows,
   History,
+  ListChecks,
   Link2,
+  LoaderCircle,
   MessageSquareText,
   RotateCcw,
   Scale,
@@ -46,8 +51,10 @@ import {
   SeverityBadge,
   StatusBadge,
   TypeBadge,
+  Modal,
 } from "./UI";
 import { CommentDialog, RiskDialog, decisionDialogCopy } from "./Dialogs";
+import { isProcessing } from "../lib/tasks";
 
 const TABS = [
   { id: "review", label: "风险审阅", icon: ShieldAlert },
@@ -380,6 +387,12 @@ function ReviewView({
                           <span>{item.status_note}</span>
                         </div>
                       )}
+                      {item.inherited_from_risk_id && (
+                        <div className="risk-inherited">
+                          <Link2 size={13} />
+                          从上一版本继承风险处置
+                        </div>
+                      )}
                       {canReview && (
                         <div className="risk-actions">
                           <button
@@ -424,6 +437,10 @@ function ReviewView({
           <div>
             <span className="eyebrow">SOURCE DOCUMENT</span>
             <strong>{version.filename}</strong>
+            <span className="parse-mode-line">
+              {version.parse_mode}
+              {version.ocr_page_count > 0 && ` · OCR ${version.ocr_page_count} 页 · 置信度 ${Math.round((version.ocr_confidence || 0) * 100)}%`}
+            </span>
           </div>
           <div className="page-controls">
             <button
@@ -506,18 +523,50 @@ function ReviewView({
 }
 
 function ApprovalsView({ contract }) {
-  if (!contract.approvals.length) {
-    return (
-      <EmptyState
-        icon={MessageSquareText}
-        title="尚无审批记录"
-        description="提交审批并完成人工决策后，审批意见会保留在这里。"
-      />
-    );
-  }
   return (
     <div className="approval-view page-enter">
-      {contract.approvals.map((approval) => {
+      {contract.approval_steps?.length > 0 && (
+        <section className="approval-progress">
+          <div className="section-heading">
+            <div>
+              <span className="eyebrow">APPROVAL ROUTE</span>
+              <h2>审批流程</h2>
+            </div>
+            <span className="section-count">{contract.approval_round}</span>
+          </div>
+          {Object.entries(
+            contract.approval_steps.reduce((groups, step) => {
+              (groups[step.round_no] ||= []).push(step);
+              return groups;
+            }, {}),
+          )
+            .sort(([left], [right]) => Number(right) - Number(left))
+            .map(([round, steps]) => (
+              <div className="approval-round" key={round}>
+                <div className="approval-round-label">第 {round} 轮</div>
+                <div className="approval-step-row">
+                  {steps.map((step, index) => (
+                    <div className={`approval-step step-${step.status.toLowerCase()}`} key={step.id}>
+                      <span className="step-number">{index + 1}</span>
+                      <span>
+                        <strong>{step.role_required === "legal" ? "法务审批" : step.role_required === "finance" ? "财务审批" : "法务主管审批"}</strong>
+                        <small>{step.assignee?.name || "待分配"} · {step.status === "PENDING" ? "处理中" : step.status === "COMPLETED" ? DECISION_LABELS[step.decision] : step.status === "WAITING" ? "等待前序" : "已取消"}</small>
+                        {step.due_at && <small><CalendarClock size={11} /> 截止 {formatDate(step.due_at, true)}</small>}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ))}
+        </section>
+      )}
+      {!contract.approvals.length ? (
+        <EmptyState
+          icon={MessageSquareText}
+          title="尚无审批记录"
+          description="提交审批并完成人工决策后，审批意见会保留在这里。"
+        />
+      ) : contract.approvals.map((approval) => {
         const approved = approval.decision === "APPROVED";
         const returned = approval.decision === "RETURNED";
         return (
@@ -531,6 +580,7 @@ function ApprovalsView({ contract }) {
                   <Avatar user={approval.reviewer} size="sm" />
                   <strong>{approval.reviewer?.name}</strong>
                   <span>{DECISION_LABELS[approval.decision]}</span>
+                  <span>第 {approval.round_no} 轮</span>
                 </div>
                 <time>{formatDate(approval.created_at, true)}</time>
               </header>
@@ -573,18 +623,140 @@ function AuditView({ contract }) {
   );
 }
 
+function SubmitApprovalDialog({ open, onClose, legalUsers, onSubmit }) {
+  const [comment, setComment] = useState("已完成业务核对，请法务审阅风险条款。");
+  const [assignedLegalId, setAssignedLegalId] = useState("");
+  const [dueAt, setDueAt] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!open) return;
+    setAssignedLegalId(legalUsers[0]?.id || "");
+    setDueAt("");
+    setError("");
+  }, [open, legalUsers]);
+
+  async function submit(event) {
+    event.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      await onSubmit({
+        comment: comment.trim(),
+        assignedLegalId: assignedLegalId || null,
+        dueAt: dueAt ? new Date(dueAt).toISOString() : null,
+      });
+      onClose();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal open={open} onClose={busy ? () => {} : onClose} title="提交人工审批" eyebrow="HUMAN REVIEW ROUTE">
+      <form className="dialog-form" onSubmit={submit}>
+        <p className="dialog-description">系统将根据合同类型、金额和风险等级生成审批步骤。提交人不能审批自己的合同。</p>
+        <label className="form-field">
+          <span>负责法务</span>
+          <select value={assignedLegalId} onChange={(event) => setAssignedLegalId(event.target.value)}>
+            {legalUsers.map((user) => <option key={user.id} value={user.id}>{user.name} · {user.title}</option>)}
+          </select>
+        </label>
+        <label className="form-field">
+          <span>审批截止时间</span>
+          <input type="datetime-local" value={dueAt} onChange={(event) => setDueAt(event.target.value)} />
+        </label>
+        <label className="form-field">
+          <span>提交说明</span>
+          <textarea rows={4} value={comment} onChange={(event) => setComment(event.target.value)} maxLength={1000} />
+          <small>{comment.length} / 1000</small>
+        </label>
+        {error && <div className="form-error"><AlertTriangle size={16} />{error}</div>}
+        <div className="dialog-actions">
+          <button type="button" className="button button-ghost" onClick={onClose} disabled={busy}>取消</button>
+          <button type="submit" className="button button-primary" disabled={busy || comment.trim().length < 2}>
+            {busy ? <LoaderCircle size={16} className="spin" /> : <FileUp size={16} />}
+            {busy ? "正在提交" : "提交审批"}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function AssignmentDialog({ open, onClose, legalUsers, initialId, initialDue, onSubmit }) {
+  const [legalId, setLegalId] = useState(initialId || "");
+  const [dueAt, setDueAt] = useState(initialDue ? new Date(initialDue).toISOString().slice(0, 16) : "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!open) return;
+    setLegalId(initialId || legalUsers[0]?.id || "");
+    setDueAt(initialDue ? new Date(initialDue).toISOString().slice(0, 16) : "");
+    setError("");
+  }, [open, initialId, initialDue, legalUsers]);
+
+  async function submit(event) {
+    event.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      await onSubmit(legalId, dueAt ? new Date(dueAt).toISOString() : null);
+      onClose();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal open={open} onClose={busy ? () => {} : onClose} title="指派法务与截止时间" eyebrow="LEGAL ASSIGNMENT">
+      <form className="dialog-form" onSubmit={submit}>
+        <label className="form-field">
+          <span>负责法务</span>
+          <select value={legalId} onChange={(event) => setLegalId(event.target.value)}>
+            {legalUsers.map((user) => <option key={user.id} value={user.id}>{user.name} · {user.title}</option>)}
+          </select>
+        </label>
+        <label className="form-field">
+          <span>审批截止时间</span>
+          <input type="datetime-local" value={dueAt} onChange={(event) => setDueAt(event.target.value)} />
+        </label>
+        {error && <div className="form-error"><AlertTriangle size={16} />{error}</div>}
+        <div className="dialog-actions">
+          <button type="button" className="button button-ghost" onClick={onClose} disabled={busy}>取消</button>
+          <button type="submit" className="button button-primary" disabled={busy || !legalId}>
+            {busy ? <LoaderCircle size={16} className="spin" /> : <UserRound size={16} />}
+            {busy ? "正在指派" : "确认指派"}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
 export default function ContractWorkspace({
   contract,
   loading,
   error,
   currentUser,
+  users = [],
   onBack,
   onRefresh,
   onUploadRevision,
   onDownload,
   onSubmitContract,
   onDecision,
+  onAssign,
+  onRemind,
   onRiskUpdate,
+  onExportReport,
+  onRetryProcessing,
 }) {
   const [tab, setTab] = useState("review");
   const [selectedRisk, setSelectedRisk] = useState(null);
@@ -618,14 +790,28 @@ export default function ContractWorkspace({
   }
 
   const isOwner = contract.owner?.id === currentUser.id;
-  const canUpload = currentUser.role === "admin" || (currentUser.role === "submitter" && isOwner);
+  const canUpload =
+    (currentUser.role === "admin" || (currentUser.role === "submitter" && isOwner)) &&
+    ["DRAFT", "CHANGES_REQUESTED", "REJECTED", "APPROVED"].includes(contract.status) &&
+    !isProcessing(contract);
   const canSubmit =
-    canUpload && ["DRAFT", "CHANGES_REQUESTED", "REJECTED"].includes(contract.status);
+    canUpload &&
+    contract.processing_status === "COMPLETED" &&
+    ["DRAFT", "CHANGES_REQUESTED", "REJECTED"].includes(contract.status);
+  const currentStep = contract.current_approval_step;
   const canDecide =
-    (currentUser.role === "legal" || currentUser.role === "admin") &&
-    contract.status === "PENDING_REVIEW";
+    contract.status === "PENDING_REVIEW" &&
+    currentStep?.status === "PENDING" &&
+    (currentUser.role === "admin" ||
+      (currentUser.role === currentStep.role_required &&
+        (!currentStep.assignee || currentStep.assignee.id === currentUser.id)));
+  const canAssign = ["legal_lead", "admin"].includes(currentUser.role);
+  const canRemind = canAssign && contract.status === "PENDING_REVIEW";
   const currentVersion = contract.current_version;
   const decisionCopy = dialog?.type === "decision" ? decisionDialogCopy(dialog.decision) : null;
+  const legalUsers = users.filter((user) => user.role === "legal" && user.is_active !== false);
+  const failedJob = contract.processing_jobs?.find((job) => job.status === "FAILED");
+  const processing = isProcessing(contract);
 
   function openRiskDialog(_kind, risk, status) {
     setDialog({ type: "risk", risk, status });
@@ -656,6 +842,19 @@ export default function ContractWorkspace({
           <button type="button" className="button button-ghost" onClick={onDownload}>
             <Download size={16} /> 原始文件
           </button>
+          <button type="button" className="button button-ghost" onClick={() => setDialog({ type: "reports" })}>
+            <FileDown size={16} /> 导出
+          </button>
+          {canAssign && (
+            <button type="button" className="button button-ghost" onClick={() => setDialog({ type: "assign" })}>
+              <UserRound size={16} /> 指派法务
+            </button>
+          )}
+          {canRemind && (
+            <button type="button" className="button button-ghost" onClick={() => setDialog({ type: "remind" })}>
+              <BellRing size={16} /> 催办
+            </button>
+          )}
           {canUpload && (
             <button type="button" className="button button-secondary" onClick={onUploadRevision}>
               <Upload size={16} /> 上传修订
@@ -669,12 +868,37 @@ export default function ContractWorkspace({
         </div>
       </header>
 
+      {processing && (
+        <div className="processing-banner">
+          <LoaderCircle size={18} className="spin" />
+          <div>
+            <strong>合同正在异步处理</strong>
+            <span>{contract.processing_jobs?.[0]?.status || contract.processing_status} · 进度 {contract.processing_jobs?.[0]?.progress || 0}%</span>
+          </div>
+          <button type="button" onClick={onRefresh}>刷新状态</button>
+        </div>
+      )}
+      {failedJob && (
+        <div className="processing-banner failed">
+          <AlertTriangle size={18} />
+          <div><strong>处理失败</strong><span>{failedJob.error || "解析或 OCR 未完成"}</span></div>
+          <button type="button" onClick={onRetryProcessing}>重试任务</button>
+        </div>
+      )}
+      {currentVersion?.parse_warnings?.length > 0 && (
+        <div className="parse-warning">
+          <AlertTriangle size={16} />
+          {currentVersion.parse_warnings.join("；")}
+        </div>
+      )}
+
       <div className="workspace-stats">
         <MiniStat label="风险评分" value={<RiskBadge level={contract.risk_level} score={contract.risk_score} />} icon={AlertTriangle} />
         <MiniStat label="待处理" value={`${contract.open_risk_count} 项`} icon={CircleDot} />
         <MiniStat label="合同金额" value={formatAmount(contract.amount, contract.currency)} icon={Scale} />
         <MiniStat label="页数" value={`${contract.page_count} 页`} icon={FileClock} />
         <MiniStat label="法务负责人" value={contract.legal_owner?.name || "待分配"} icon={UserRound} />
+        <MiniStat label="审批截止" value={contract.due_at ? formatDate(contract.due_at, true) : "未设置"} icon={CalendarClock} />
         <MiniStat label="最近更新" value={formatRelative(contract.updated_at)} icon={Clock3} />
       </div>
 
@@ -682,8 +906,8 @@ export default function ContractWorkspace({
         <section className="decision-deck">
           <div>
             <span className="eyebrow">HUMAN DECISION REQUIRED</span>
-            <strong>当前版本等待法务人工审批</strong>
-            <p>系统结论仅用于辅助判断，请在完成风险复核后记录审批意见。</p>
+            <strong>当前步骤：{currentStep?.role_required === "legal" ? "法务审批" : currentStep?.role_required === "finance" ? "财务审批" : "法务主管审批"}</strong>
+            <p>{currentStep?.assignee?.name || "待分配"} · 第 {currentStep?.round_no} 轮第 {currentStep?.step_no} 步。系统结论仅用于辅助判断。</p>
           </div>
           <div className="decision-actions">
             <button type="button" className="decision-button return" onClick={() => setDialog({ type: "decision", decision: "RETURNED" })}>
@@ -751,15 +975,11 @@ export default function ContractWorkspace({
         {tab === "audit" && <AuditView contract={contract} />}
       </div>
 
-      <CommentDialog
+      <SubmitApprovalDialog
         open={dialog?.type === "submit"}
         onClose={() => setDialog(null)}
-        title="提交人工审批"
-        eyebrow={`v${contract.latest_version_no} · HUMAN REVIEW`}
-        description="提交后合同进入审阅中状态，法务可结合风险、原文与字段证据作出人工决策。"
-        submitLabel="提交法务审批"
-        initialComment="已完成业务核对，请法务审阅风险条款。"
-        onSubmit={(comment) => onSubmitContract(comment)}
+        legalUsers={legalUsers}
+        onSubmit={onSubmitContract}
       />
 
       <CommentDialog
@@ -772,6 +992,44 @@ export default function ContractWorkspace({
         tone={decisionCopy?.tone || "primary"}
         onSubmit={(comment) => onDecision(dialog.decision, comment)}
       />
+
+      <AssignmentDialog
+        open={dialog?.type === "assign"}
+        onClose={() => setDialog(null)}
+        legalUsers={legalUsers}
+        initialId={contract.assigned_legal?.id}
+        initialDue={contract.due_at}
+        onSubmit={onAssign}
+      />
+
+      <CommentDialog
+        open={dialog?.type === "remind"}
+        onClose={() => setDialog(null)}
+        title="催办当前审批人"
+        eyebrow={`ROUND ${contract.approval_round} · REMINDER`}
+        description="催办会向当前步骤负责人发送站内通知，并写入审计记录。"
+        submitLabel="发送催办"
+        initialComment="该合同审批即将到期，请优先处理。"
+        onSubmit={onRemind}
+      />
+
+      <Modal open={dialog?.type === "reports"} onClose={() => setDialog(null)} title="导出审阅文件" eyebrow="TRACEABLE EXPORTS">
+        <div className="dialog-form report-export-grid">
+          <p className="dialog-description">导出不会修改原始合同。文件包含当前版本的风险、证据、处置和审批记录，并记录审计事件。</p>
+          <button type="button" className="report-export-card" onClick={() => onExportReport("review", "pdf")}>
+            <FileDown size={21} /><span><strong>审阅报告 PDF</strong><small>适合归档与审批传阅</small></span>
+          </button>
+          <button type="button" className="report-export-card" onClick={() => onExportReport("review", "docx")}>
+            <FileDown size={21} /><span><strong>审阅报告 DOCX</strong><small>适合内部修订引用</small></span>
+          </button>
+          <button type="button" className="report-export-card" onClick={() => onExportReport("memo", "pdf")} disabled={contract.version_count < 2}>
+            <GitCompareArrows size={21} /><span><strong>修订备忘录 PDF</strong><small>{contract.version_count < 2 ? "需要至少两个版本" : "字段、条款与风险变化"}</small></span>
+          </button>
+          <button type="button" className="report-export-card" onClick={() => onExportReport("memo", "docx")} disabled={contract.version_count < 2}>
+            <GitCompareArrows size={21} /><span><strong>修订备忘录 DOCX</strong><small>{contract.version_count < 2 ? "需要至少两个版本" : "适合发给业务修订"}</small></span>
+          </button>
+        </div>
+      </Modal>
 
       <RiskDialog
         open={dialog?.type === "risk"}

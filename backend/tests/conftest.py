@@ -10,6 +10,16 @@ from app.config import Settings
 from app.main import create_app
 
 
+EMAILS = {
+    "submitter": "submitter@example.local",
+    "legal": "legal@example.local",
+    "legal_lead": "lead@example.local",
+    "finance": "finance@example.local",
+    "admin": "admin@example.local",
+}
+PASSWORD = "Demo123!"
+
+
 def make_docx(text: str) -> bytes:
     document = Document()
     for line in text.strip().splitlines():
@@ -19,12 +29,23 @@ def make_docx(text: str) -> bytes:
     return buffer.getvalue()
 
 
+def login(client: TestClient, role: str = "submitter") -> dict:
+    response = client.post(
+        "/api/auth/login",
+        json={"email": EMAILS[role], "password": PASSWORD},
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["user"]
+
+
 @pytest.fixture
 def client(tmp_path):
     settings = Settings(
         seed_demo=False,
         database_url=f"sqlite:///{(tmp_path / 'test.db').as_posix()}",
         data_dir=tmp_path / "data",
+        task_mode="inline",
+        ocr_enabled=True,
     )
     app = create_app(settings)
     with TestClient(app) as test_client:
@@ -37,22 +58,8 @@ def demo_client(tmp_path):
         seed_demo=True,
         database_url=f"sqlite:///{(tmp_path / 'demo.db').as_posix()}",
         data_dir=tmp_path / "data",
+        task_mode="inline",
     )
     app = create_app(settings)
     with TestClient(app) as test_client:
         yield test_client
-
-
-@pytest.fixture
-def submitter_headers():
-    return {"X-User-Id": "user-submitter"}
-
-
-@pytest.fixture
-def legal_headers():
-    return {"X-User-Id": "user-legal"}
-
-
-@pytest.fixture
-def admin_headers():
-    return {"X-User-Id": "user-admin"}

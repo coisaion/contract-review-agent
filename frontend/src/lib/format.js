@@ -1,6 +1,8 @@
 export const ROLE_LABELS = {
   submitter: "提交人",
   legal: "法务",
+  legal_lead: "法务主管",
+  finance: "财务",
   admin: "管理员",
 };
 
@@ -16,6 +18,7 @@ export const STATUS_LABELS = {
   APPROVED: "已批准",
   REJECTED: "已拒绝",
   CHANGES_REQUESTED: "待修订",
+  PROCESSING: "处理中",
 };
 
 export const RISK_LABELS = {
@@ -48,6 +51,14 @@ export const ACTION_LABELS = {
   RISK_STATUS_UPDATED: "风险处理",
   RULE_UPDATED: "规则更新",
   EVALUATION_RUN: "离线评测",
+  VERSION_ANALYZED: "异步审阅完成",
+  LEGAL_ASSIGNED: "法务指派",
+  APPROVAL_REMINDED: "审批催办",
+  REPORT_EXPORTED: "报告导出",
+  RULE_SET_DRAFT_CREATED: "规则草稿创建",
+  RULE_SET_DRAFT_UPDATED: "规则草稿更新",
+  RULE_SET_SIMULATED: "历史合同模拟",
+  RULE_SET_PUBLISHED: "规则集发布",
 };
 
 export function formatDate(value, withTime = false) {

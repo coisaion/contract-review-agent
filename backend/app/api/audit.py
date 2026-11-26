@@ -5,6 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import CurrentUser, DbSession
+from app.auth.permissions import can_view_global_audit
 from app.application.serializers import audit_dict
 from app.models import AuditEvent
 
@@ -19,7 +20,7 @@ def list_audit_events(
     contract_id: str | None = None,
     limit: int = 100,
 ) -> list[dict]:
-    if actor.role != "admin":
+    if not can_view_global_audit(actor):
         raise HTTPException(status_code=403, detail="仅管理员可查看全局审计日志")
     limit = min(max(limit, 1), 500)
     statement = (

@@ -52,7 +52,7 @@ def run_evaluation(
     db: Session,
     *,
     actor: User,
-    dataset: str = "baseline.json",
+    dataset: str = "pilot-redacted-60.json",
 ) -> dict:
     if actor.role != "admin":
         raise HTTPException(status_code=403, detail="仅管理员可运行离线评测")

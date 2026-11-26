@@ -2,22 +2,23 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import Depends, Header, HTTPException, Request
+from fastapi import Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.config import Settings
+from app.auth.service import AuthService, SESSION_COOKIE
 from app.models import User
 
 
 def get_current_user(
     db: Annotated[Session, Depends(get_db)],
-    x_user_id: Annotated[str | None, Header(alias="X-User-Id")] = None,
+    request: Request,
 ) -> User:
-    user_id = x_user_id or "user-submitter"
-    user = db.get(User, user_id)
+    settings: Settings = request.app.state.settings
+    user = AuthService(db, settings).resolve_session(request.cookies.get(SESSION_COOKIE))
     if user is None:
-        raise HTTPException(status_code=401, detail="未知用户，请选择有效角色")
+        raise HTTPException(status_code=401, detail="请先登录")
     return user
 
 

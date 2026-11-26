@@ -1,18 +1,24 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Activity,
-  BookOpenCheck,
-  Check,
+  Bell,
+  CheckCheck,
   ChevronDown,
   ClipboardCheck,
-  FileSearch,
+  Clock3,
+  Github,
   History,
+  KeyRound,
   LayoutDashboard,
+  LogOut,
   Menu,
+  Moon,
   Scale,
   Settings2,
+  Sun,
+  X,
 } from "lucide-react";
-import { ROLE_LABELS } from "../lib/format";
+import { formatRelative, ROLE_LABELS } from "../lib/format";
 import { Avatar } from "./UI";
 
 const MAIN_ITEMS = [
@@ -20,11 +26,118 @@ const MAIN_ITEMS = [
   { id: "queue", label: "审阅队列", icon: ClipboardCheck },
 ];
 
-const ADMIN_ITEMS = [
-  { id: "rules", label: "规则配置", icon: Settings2 },
-  { id: "audit", label: "审计日志", icon: History },
-  { id: "evaluation", label: "离线评测", icon: Activity },
-];
+function navItemsFor(user) {
+  const items = [...MAIN_ITEMS];
+  if (user?.role === "admin") {
+    items.push(
+      { id: "rules", label: "规则配置", icon: Settings2 },
+      { id: "audit", label: "审计日志", icon: History },
+      { id: "evaluation", label: "离线评测", icon: Activity },
+    );
+  } else if (user?.role === "legal_lead") {
+    items.push({ id: "audit", label: "审计日志", icon: History });
+  }
+  return items;
+}
+
+function Brand() {
+  return (
+    <button type="button" className="mineru-brand" onClick={() => window.scrollTo({ top: 0, behavior: "smooth" })}>
+      <span className="mineru-brand-mark"><Scale size={20} strokeWidth={2} /></span>
+      <span>契约镜</span>
+    </button>
+  );
+}
+
+export function TopBar({
+  section,
+  onNavigate,
+  currentUser,
+  queueCount = 0,
+  notifications = [],
+  unreadCount = 0,
+  onToggleMenu,
+  onLogout,
+  onChangePassword,
+  onNotificationRead,
+  onMarkAllNotificationsRead,
+  onOpenContract,
+  theme = "light",
+  onToggleTheme,
+}) {
+  const navItems = navItemsFor(currentUser);
+  return (
+    <header className="mineru-topbar">
+      <div className="mineru-nav-shell">
+        <div className="mineru-nav-left">
+          <Brand />
+          <nav className="mineru-desktop-nav" aria-label="主导航">
+            {navItems.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className={section === item.id ? "active" : ""}
+                onClick={() => onNavigate(item.id)}
+              >
+                {item.label}
+                {item.id === "queue" && queueCount > 0 && <span>{queueCount}</span>}
+              </button>
+            ))}
+          </nav>
+        </div>
+        <div className="mineru-nav-actions">
+          <ThemeToggle theme={theme} onToggle={onToggleTheme} />
+          <GitHubLink />
+          <NotificationMenu
+            notifications={notifications}
+            unreadCount={unreadCount}
+            onRead={onNotificationRead}
+            onReadAll={onMarkAllNotificationsRead}
+            onOpenContract={onOpenContract}
+          />
+          <AccountMenu
+            currentUser={currentUser}
+            onLogout={onLogout}
+            onChangePassword={onChangePassword}
+          />
+          <button type="button" className="mineru-mobile-menu" onClick={onToggleMenu} aria-label="打开导航">
+            <Menu size={19} />
+          </button>
+        </div>
+      </div>
+    </header>
+  );
+}
+
+export function ThemeToggle({ theme, onToggle }) {
+  const dark = theme === "dark";
+  return (
+    <button
+      type="button"
+      className="mineru-icon-action mineru-theme-toggle"
+      onClick={onToggle}
+      aria-label={dark ? "切换到亮色模式" : "切换到暗色模式"}
+      title={dark ? "切换到亮色模式" : "切换到暗色模式"}
+    >
+      {dark ? <Sun size={18} /> : <Moon size={18} />}
+    </button>
+  );
+}
+
+export function GitHubLink() {
+  return (
+    <a
+      className="mineru-icon-action mineru-github-link"
+      href="https://github.com/coisaion/contract-review-agent"
+      target="_blank"
+      rel="noreferrer"
+      aria-label="打开 GitHub 仓库"
+      title="GitHub 仓库"
+    >
+      <Github size={18} />
+    </a>
+  );
+}
 
 export function Sidebar({
   section,
@@ -34,35 +147,31 @@ export function Sidebar({
   mobileOpen,
   onClose,
 }) {
-  const isAdmin = currentUser?.role === "admin";
+  if (!mobileOpen) return null;
+  const navItems = navItemsFor(currentUser);
   return (
-    <>
-      {mobileOpen && <button className="sidebar-scrim" type="button" onClick={onClose} aria-label="关闭导航" />}
-      <aside className={`sidebar ${mobileOpen ? "sidebar-open" : ""}`}>
-        <div className="brand">
-          <span className="brand-mark"><Scale size={22} strokeWidth={1.7} /></span>
+    <div className="mineru-mobile-layer">
+      <button type="button" className="mineru-mobile-scrim" onClick={onClose} aria-label="关闭导航" />
+      <aside className="mineru-mobile-nav">
+        <div className="mineru-mobile-nav-head">
+          <Brand />
+          <button type="button" onClick={onClose} aria-label="关闭导航"><X size={20} /></button>
+        </div>
+        <div className="mineru-mobile-user">
+          <Avatar user={currentUser} />
           <div>
-            <strong>契约镜</strong>
-            <small>CONTRACT REVIEW</small>
+            <strong>{currentUser?.name}</strong>
+            <span>{ROLE_LABELS[currentUser?.role]}</span>
           </div>
         </div>
-
-        <div className="sidebar-context">
-          <span className="context-kicker">企业合同工作区</span>
-          <span className="context-name">上海启明科技</span>
-          <span className="context-rule" />
-        </div>
-
-        <nav className="sidebar-nav" aria-label="主导航">
-          <span className="nav-label">工作台</span>
-          {MAIN_ITEMS.map((item) => {
+        <nav>
+          {navItems.map((item) => {
             const Icon = item.icon;
-            const active = section === item.id;
             return (
               <button
                 key={item.id}
                 type="button"
-                className={`nav-item ${active ? "active" : ""}`}
+                className={section === item.id ? "active" : ""}
                 onClick={() => {
                   onNavigate(item.id);
                   onClose();
@@ -74,208 +183,125 @@ export function Sidebar({
               </button>
             );
           })}
-          {isAdmin && (
-            <>
-              <span className="nav-label nav-label-spaced">治理</span>
-              {ADMIN_ITEMS.map((item) => {
-                const Icon = item.icon;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    className={`nav-item ${section === item.id ? "active" : ""}`}
-                    onClick={() => {
-                      onNavigate(item.id);
-                      onClose();
-                    }}
-                  >
-                    <Icon size={18} />
-                    <span>{item.label}</span>
-                  </button>
-                );
-              })}
-            </>
-          )}
         </nav>
-
-        <div className="sidebar-note">
-          <FileSearch size={18} />
-          <div>
-            <strong>辅助审阅</strong>
-            <span>系统不自动批准合同，也不覆盖原始文件。</span>
-          </div>
-        </div>
-
-        <div className="sidebar-user">
-          <Avatar user={currentUser} />
-          <div>
-            <strong>{currentUser?.name || "载入中"}</strong>
-            <span>{ROLE_LABELS[currentUser?.role] || "—"}</span>
-          </div>
-          <BookOpenCheck size={17} className="sidebar-user-mark" />
-        </div>
+        <p className="mineru-mobile-note">合同审阅结果仅用于辅助判断，不替代律师，不自动批准合同。</p>
       </aside>
-    </>
+    </div>
   );
 }
 
-export function TopBar({ currentUser, users, onUserChange, onToggleMenu }) {
-  return (
-    <header className="topbar">
-      <div className="topbar-left">
-        <button type="button" className="mobile-menu-button" onClick={onToggleMenu} aria-label="打开导航">
-          <Menu size={20} />
-        </button>
-        <div className="topbar-copy">
-          <span className="live-mark"><i /> LOCAL WORKSPACE</span>
-          <span className="topbar-date">
-            {new Intl.DateTimeFormat("zh-CN", {
-              month: "long",
-              day: "numeric",
-              weekday: "short",
-            }).format(new Date())}
-          </span>
-        </div>
-      </div>
-      <IdentitySwitcher
-        currentUser={currentUser}
-        users={users}
-        onUserChange={onUserChange}
-      />
-    </header>
-  );
-}
-
-function IdentitySwitcher({ currentUser, users, onUserChange }) {
+function AccountMenu({ currentUser, onLogout, onChangePassword }) {
   const [open, setOpen] = useState(false);
-  const [activeIndex, setActiveIndex] = useState(0);
-  const triggerRef = useRef(null);
   const rootRef = useRef(null);
-  const optionRefs = useRef([]);
-
-  useEffect(() => {
-    const selectedIndex = users.findIndex((user) => user.id === currentUser?.id);
-    setActiveIndex(selectedIndex >= 0 ? selectedIndex : 0);
-  }, [currentUser?.id, users]);
 
   useEffect(() => {
     if (!open) return undefined;
-    const closeOnOutsideClick = (event) => {
+    const close = (event) => {
       if (!rootRef.current?.contains(event.target)) setOpen(false);
     };
-    document.addEventListener("mousedown", closeOnOutsideClick);
-    return () => document.removeEventListener("mousedown", closeOnOutsideClick);
+    document.addEventListener("mousedown", close);
+    return () => document.removeEventListener("mousedown", close);
   }, [open]);
 
-  useEffect(() => {
-    if (open) optionRefs.current[activeIndex]?.focus();
-  }, [activeIndex, open]);
-
-  function openMenu() {
-    const selectedIndex = users.findIndex((user) => user.id === currentUser?.id);
-    setActiveIndex(selectedIndex >= 0 ? selectedIndex : 0);
-    setOpen(true);
-  }
-
-  function closeMenu({ restoreFocus = false } = {}) {
-    setOpen(false);
-    if (restoreFocus) triggerRef.current?.focus();
-  }
-
-  function selectUser(user) {
-    closeMenu({ restoreFocus: true });
-    if (user.id !== currentUser?.id) onUserChange(user.id);
-  }
-
-  function handleMenuKeyDown(event) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      closeMenu({ restoreFocus: true });
-      return;
-    }
-    if (event.key === "Tab") {
-      setOpen(false);
-      return;
-    }
-    if (!["ArrowDown", "ArrowUp", "Home", "End", "Enter", " "].includes(event.key)) return;
-    event.preventDefault();
-    if (event.key === "Enter" || event.key === " ") {
-      const user = users[activeIndex];
-      if (user) selectUser(user);
-      return;
-    }
-    let nextIndex = activeIndex;
-    if (event.key === "ArrowDown") nextIndex = (activeIndex + 1) % users.length;
-    if (event.key === "ArrowUp") nextIndex = (activeIndex - 1 + users.length) % users.length;
-    if (event.key === "Home") nextIndex = 0;
-    if (event.key === "End") nextIndex = users.length - 1;
-    setActiveIndex(nextIndex);
-  }
-
   return (
-    <div className="role-switcher" ref={rootRef}>
+    <div className="mineru-account" ref={rootRef}>
       <button
-        ref={triggerRef}
         type="button"
-        className={`role-switcher-trigger ${open ? "open" : ""}`}
-        onClick={() => (open ? closeMenu() : openMenu())}
-        onKeyDown={(event) => {
-          if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-            event.preventDefault();
-            openMenu();
-          }
-        }}
-        aria-haspopup="menu"
+        className={`mineru-account-trigger ${open ? "open" : ""}`}
+        onClick={() => setOpen((value) => !value)}
+        aria-label={`账户 ${currentUser?.name || ""}`}
         aria-expanded={open}
-        aria-label={`当前身份 ${currentUser?.name || ""}，切换用户`}
       >
         <Avatar user={currentUser} size="sm" />
-        <span className="role-switcher-copy">
-          <small>当前身份</small>
-          <strong>{currentUser?.name || "载入中"}<i>·</i>{ROLE_LABELS[currentUser?.role] || "—"}</strong>
+        <span>
+          <small>{ROLE_LABELS[currentUser?.role]}</small>
+          <strong>{currentUser?.name}</strong>
         </span>
-        <ChevronDown size={15} className="role-switcher-chevron" />
+        <ChevronDown size={14} />
       </button>
-
       {open && (
-        <div className="identity-menu" role="menu" aria-label="切换当前身份" onKeyDown={handleMenuKeyDown}>
-          <div className="identity-menu-head">
+        <div className="mineru-account-menu">
+          <header>
+            <Avatar user={currentUser} />
             <div>
-              <span className="eyebrow">IDENTITY</span>
-              <strong>切换工作身份</strong>
+              <strong>{currentUser?.name}</strong>
+              <span>{currentUser?.email}</span>
             </div>
-            <span>{users.length} 个身份</span>
-          </div>
-          <div className="identity-options">
-            {users.map((user, index) => {
-              const selected = user.id === currentUser?.id;
-              return (
-                <button
-                  key={user.id}
-                  ref={(node) => {
-                    optionRefs.current[index] = node;
-                  }}
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={selected}
-                  tabIndex={activeIndex === index ? 0 : -1}
-                  className={`identity-option ${selected ? "selected" : ""}`}
-                  data-user-id={user.id}
-                  onFocus={() => setActiveIndex(index)}
-                  onClick={() => selectUser(user)}
-                >
-                  <Avatar user={user} />
-                  <span className="identity-option-copy">
-                    <strong>{user.name}</strong>
-                    <small>{user.title}</small>
-                  </span>
-                  <span className={`identity-role role-${user.role}`}>{ROLE_LABELS[user.role]}</span>
-                  <span className="identity-check" aria-hidden="true">
-                    {selected && <Check size={15} strokeWidth={2.4} />}
-                  </span>
-                </button>
-              );
-            })}
+          </header>
+          <button type="button" onClick={() => { setOpen(false); onChangePassword(); }}>
+            <KeyRound size={16} /><span>修改密码</span>
+          </button>
+          <button type="button" className="danger" onClick={onLogout}>
+            <LogOut size={16} /><span>退出登录</span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function NotificationMenu({
+  notifications,
+  unreadCount,
+  onRead,
+  onReadAll,
+  onOpenContract,
+}) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef(null);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const close = (event) => {
+      if (!rootRef.current?.contains(event.target)) setOpen(false);
+    };
+    document.addEventListener("mousedown", close);
+    return () => document.removeEventListener("mousedown", close);
+  }, [open]);
+
+  return (
+    <div className="mineru-notifications" ref={rootRef}>
+      <button
+        type="button"
+        className={`mineru-notification-trigger ${open ? "open" : ""}`}
+        onClick={() => setOpen((value) => !value)}
+        aria-label={`通知，${unreadCount} 条未读`}
+      >
+        <Bell size={18} />
+        {unreadCount > 0 && <span>{unreadCount > 99 ? "99+" : unreadCount}</span>}
+      </button>
+      {open && (
+        <div className="mineru-notification-panel">
+          <header>
+            <div><span>通知与待办</span><small>NOTIFICATIONS</small></div>
+            {unreadCount > 0 && (
+              <button type="button" onClick={onReadAll}><CheckCheck size={14} />全部已读</button>
+            )}
+          </header>
+          <div className="mineru-notification-list">
+            {notifications.length === 0 ? (
+              <div className="mineru-notification-empty"><Bell size={20} />暂无通知</div>
+            ) : notifications.map((item) => (
+              <button
+                type="button"
+                key={item.id}
+                className={`mineru-notification-item ${item.read ? "read" : "unread"}`}
+                onClick={() => {
+                  if (!item.read) onRead(item.id);
+                  if (item.contract_id) {
+                    onOpenContract(item.contract_id);
+                    setOpen(false);
+                  }
+                }}
+              >
+                <i />
+                <span>
+                  <strong>{item.title}</strong>
+                  <p>{item.message}</p>
+                  <small><Clock3 size={11} />{formatRelative(item.created_at)}</small>
+                </span>
+              </button>
+            ))}
           </div>
         </div>
       )}

@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.application.contract_service import ContractService
+from app.auth.passwords import hash_password
 from app.config import Settings
 from app.models import Contract, Rule, User
 from app.rules.defaults import DEFAULT_RULES
@@ -16,6 +17,8 @@ USERS = [
     {
         "id": "user-submitter",
         "name": "林知夏",
+        "email": "submitter@example.local",
+        "password": "Demo123!",
         "role": "submitter",
         "title": "业务提交人",
         "initials": "林",
@@ -24,6 +27,8 @@ USERS = [
     {
         "id": "user-legal",
         "name": "周砚",
+        "email": "legal@example.local",
+        "password": "Demo123!",
         "role": "legal",
         "title": "法务审阅人",
         "initials": "周",
@@ -32,18 +37,53 @@ USERS = [
     {
         "id": "user-admin",
         "name": "陈衡",
+        "email": "admin@example.local",
+        "password": "Demo123!",
         "role": "admin",
         "title": "合同管理员",
         "initials": "陈",
         "color": "#c14e33",
+    },
+    {
+        "id": "user-legal-lead",
+        "name": "沈律",
+        "email": "lead@example.local",
+        "password": "Demo123!",
+        "role": "legal_lead",
+        "title": "法务主管",
+        "initials": "沈",
+        "color": "#7b5b2d",
+    },
+    {
+        "id": "user-finance",
+        "name": "许宁",
+        "email": "finance@example.local",
+        "password": "Demo123!",
+        "role": "finance",
+        "title": "财务审批人",
+        "initials": "许",
+        "color": "#49627d",
     },
 ]
 
 
 def seed_reference_data(db: Session) -> None:
     for item in USERS:
-        if db.get(User, item["id"]) is None:
-            db.add(User(**item))
+        values = {key: value for key, value in item.items() if key != "password"}
+        existing = db.get(User, item["id"])
+        if existing is None:
+            db.add(
+                User(
+                    **values,
+                    password_hash=hash_password(item["password"]),
+                    is_active=True,
+                )
+            )
+        else:
+            existing.email = existing.email or values["email"]
+            if not existing.password_hash:
+                existing.password_hash = hash_password(item["password"])
+            existing.is_active = True
 
     existing_codes = set(db.scalars(select(Rule.code)))
     for index, item in enumerate(DEFAULT_RULES):

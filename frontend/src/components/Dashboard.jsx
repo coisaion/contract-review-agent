@@ -18,6 +18,7 @@ import {
   TypeBadge,
 } from "./UI";
 import { useMemo, useState } from "react";
+import { isProcessingFailed, isProcessing, queueContracts } from "../lib/tasks";
 
 const FILTERS = [
   { id: "all", label: "全部" },
@@ -37,15 +38,13 @@ export default function Dashboard({
 }) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("all");
+  const scopedQueue = useMemo(
+    () => queueContracts(contracts, currentUser),
+    [contracts, currentUser],
+  );
 
   const visible = useMemo(() => {
-    let items = contracts;
-    if (queueMode) {
-      items =
-        currentUser.role === "submitter"
-          ? items.filter((item) => item.status === "CHANGES_REQUESTED")
-          : items.filter((item) => item.status === "PENDING_REVIEW");
-    }
+    let items = queueMode ? scopedQueue : contracts;
     if (filter === "HIGH") {
       items = items.filter((item) => item.risk_level === "HIGH");
     } else if (filter !== "all") {
@@ -60,19 +59,26 @@ export default function Dashboard({
       );
     }
     return items;
-  }, [contracts, currentUser.role, filter, query, queueMode]);
+  }, [contracts, filter, query, queueMode, scopedQueue]);
 
   const stats = useMemo(() => {
-    const pending = contracts.filter((item) => item.status === "PENDING_REVIEW").length;
-    const highRisk = contracts.filter((item) => item.risk_level === "HIGH").length;
-    const approved = contracts.filter((item) => item.status === "APPROVED").length;
+    const source = queueMode ? scopedQueue : contracts;
+    const pending = source.filter((item) => item.status === "PENDING_REVIEW").length;
+    const highRisk = source.filter((item) => item.risk_level === "HIGH").length;
+    const approved = source.filter((item) => item.status === "APPROVED").length;
     return [
-      { label: "合同总数", value: contracts.length, suffix: "份", icon: FileSearch },
-      { label: "待审阅", value: pending, suffix: "份", icon: Clock3, emphasis: pending > 0 },
+      { label: queueMode ? "队列合同" : "合同总数", value: source.length, suffix: "份", icon: FileSearch },
+      {
+        label: queueMode && currentUser.role === "submitter" ? "待修订" : "待审阅",
+        value: queueMode && currentUser.role === "submitter" ? source.length : pending,
+        suffix: "份",
+        icon: Clock3,
+        emphasis: source.length > 0,
+      },
       { label: "高风险", value: highRisk, suffix: "份", icon: AlertTriangle, danger: highRisk > 0 },
       { label: "已批准", value: approved, suffix: "份", icon: CheckCircle2 },
     ];
-  }, [contracts]);
+  }, [contracts, currentUser.role, queueMode, scopedQueue]);
 
   return (
     <div className="dashboard page-enter">
@@ -88,7 +94,7 @@ export default function Dashboard({
               : "集中查看合同风险、审批状态与版本记录。"}
           </p>
         </div>
-        {currentUser.role !== "legal" && (
+        {["submitter", "admin"].includes(currentUser.role) && (
           <button type="button" className="button button-primary" onClick={onUpload}>
             <FilePlus2 size={18} />
             上传合同
@@ -175,7 +181,7 @@ export default function Dashboard({
             {visible.map((contract, index) => (
               <button
                 type="button"
-                className="contract-row"
+                className={`contract-row ${isProcessing(contract) ? "processing-active" : ""} ${isProcessingFailed(contract) ? "processing-failed" : ""}`}
                 key={contract.id}
                 onClick={() => onOpen(contract.id)}
                 style={{ "--delay": `${Math.min(index, 8) * 35}ms` }}
@@ -188,11 +194,20 @@ export default function Dashboard({
                     <strong>{contract.title}</strong>
                     <small>
                       {contract.counterparty || "相对方未识别"} · v{contract.latest_version_no} · {contract.page_count} 页
+                      {contract.current_step_role && ` · 当前：${{ legal: "法务", finance: "财务", legal_lead: "法务主管" }[contract.current_step_role] || contract.current_step_role}审批`}
                     </small>
                   </span>
                 </span>
                 <span><RiskBadge level={contract.risk_level} score={contract.risk_score} /></span>
-                <span><StatusBadge status={contract.status} /></span>
+                <span>
+                  {isProcessingFailed(contract) ? (
+                    <span className="processing-state failed"><AlertTriangle size={12} />处理失败</span>
+                  ) : isProcessing(contract) ? (
+                    <span className="processing-state active"><Clock3 size={12} />处理中</span>
+                  ) : (
+                    <StatusBadge status={contract.status} />
+                  )}
+                </span>
                 <span className="amount-cell">{formatAmount(contract.amount, contract.currency)}</span>
                 <span className="owner-cell">
                   <Avatar user={contract.owner} size="sm" />

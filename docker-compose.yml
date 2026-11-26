@@ -13,6 +13,14 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
 
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   api:
     build:
       context: ./backend
@@ -22,10 +30,41 @@ services:
       SEED_DEMO: "true"
       MAX_UPLOAD_MB: "20"
       CORS_ORIGINS: http://localhost:8080
+      TASK_MODE: redis
+      REDIS_URL: redis://redis:6379/0
+      TASK_QUEUE_NAME: contract-review
+      SESSION_COOKIE_SECURE: "false"
+      OCR_ENABLED: "true"
+    command:
+      - sh
+      - -c
+      - alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000
     volumes:
       - contract_files:/app/data
     depends_on:
       db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker:
+    build:
+      context: ./backend
+    environment:
+      DATABASE_URL: postgresql+psycopg://contract_review:contract_review@db:5432/contract_review
+      DATA_DIR: /app/data
+      SEED_DEMO: "false"
+      TASK_MODE: redis
+      REDIS_URL: redis://redis:6379/0
+      TASK_QUEUE_NAME: contract-review
+      OCR_ENABLED: "true"
+    volumes:
+      - contract_files:/app/data
+    command: rq worker contract-review --url redis://redis:6379/0
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
         condition: service_healthy
 
   web:

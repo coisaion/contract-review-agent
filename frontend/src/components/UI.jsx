@@ -1,3 +1,5 @@
+import { useEffect } from "react";
+import { createPortal } from "react-dom";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -93,8 +95,22 @@ export function InlineError({ message, onRetry }) {
 }
 
 export function Modal({ open, onClose, title, eyebrow, children, width = "medium" }) {
+  useEffect(() => {
+    if (!open) return undefined;
+    const previousOverflow = document.body.style.overflow;
+    const handleKeyDown = (event) => {
+      if (event.key === "Escape") onClose();
+    };
+    document.body.style.overflow = "hidden";
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [open, onClose]);
+
   if (!open) return null;
-  return (
+  return createPortal(
     <div className="modal-layer" role="presentation" onMouseDown={onClose}>
       <div
         className={`modal modal-${width}`}
@@ -114,7 +130,8 @@ export function Modal({ open, onClose, title, eyebrow, children, width = "medium
         </header>
         {children}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 

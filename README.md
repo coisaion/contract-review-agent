@@ -1,25 +1,35 @@
-# 契约镜：合同审阅与审批 Agent MVP
+# 契约镜：合同审阅与审批 Agent V2
 
-一个面向企业合同审阅场景的本地 Web 应用。系统支持上传 PDF/DOCX，解析文本、页码和条款，抽取关键字段，执行合同类型规则检查，保留原文证据，记录人工审批、风险处置、版本对比和完整审计轨迹。
+面向企业合同审阅场景的本地 Web 应用。系统完成合同解析、扫描件 OCR、字段抽取、规则检查、风险定位、法务指派、多级人工审批、版本对比、报告导出和完整审计。
 
-系统定位是辅助审阅。它不会自动批准合同，不会给出替代律师的法律结论，也不会覆盖或改写原始合同文件。
+系统只提供辅助审阅，不替代律师，不自动批准合同，不自动修改或覆盖原始文件。
 
-## 已实现能力
+## V2 已实现范围
 
-- 上传文字型 PDF 或 DOCX，单文件默认上限 20 MB。
-- 按页解析文本，识别条款结构，扫描件会明确提示暂不支持 OCR。
-- 抽取合同类型、合同方、金额、币种、生效日、到期日、付款周期、自动续约、通知期、责任上限、适用法律和保密期限。
-- NDA 8 条、采购合同 9 条、服务合同 9 条可配置规则，均给出严重级别、页码、原文引用、解释、修改建议和审批角色。
-- 提交人、法务、管理员三种角色与后端权限检查。
-- 人工提交审批、批准、拒绝、退回修订，并强制记录审批意见。
-- 法务可记录风险接受、缓解或排除状态及处置说明。
-- 上传修订版本后重新解析和审阅，比较字段、条款、完整文本和风险变化。
-- 全量审计事件：上传、审阅、提交、审批、风险处置、规则更新、离线评测。
-- 管理员规则维护、全局审计日志和离线评测页面。
-- 固定样例集与版本回归门槛，可经 API、Web 或 CLI 运行。
-- SQLite 本地即开即用，Docker Compose 提供 PostgreSQL 部署。
+- PDF、DOCX 文本解析与页码、条款定位。
+- 扫描 PDF 自动 OCR，记录页级置信度和低置信度提示。
+- NDA、采购合同、服务合同三类合同。
+- 合同类型、合同方、金额、日期、付款周期、自动续约、通知期、责任上限、适用法律等字段抽取。
+- NDA 8 条、采购合同 9 条、服务合同 9 条可配置规则。
+- 风险严重级别、原文引用、页码、解释、修改建议和审批角色。
+- 真实账号密码登录，scrypt 密码哈希、数据库会话和 HttpOnly Cookie。
+- 五种角色：提交人、法务、法务主管、财务、管理员。
+- 服务端权限校验；提交人不能审批自己的合同。
+- 法务指派、审批截止时间、多级审批、退回后重新提交。
+- 站内通知、已读状态和法务主管/管理员催办。
+- 修订版本重新审阅和风险处置继承。
+- 审阅报告、修订备忘录 PDF/DOCX 导出。
+- 异步处理任务、处理进度、失败原因、手动重试。
+- Redis/RQ 队列模式、线程回退模式、内联测试模式。
+- Alembic V2 迁移和 V1 SQLite 导入脚本。
+- 规则集草稿、历史合同模拟、发布、归档和不可变发布版本。
+- 60 份脱敏评测样例及字段、风险精确率、召回率、F1 回归。
+- MinerU 风格前端、持久化亮暗主题切换和 GitHub 仓库入口。
+- 审批期间禁止换版；最终批准或拒绝后的风险处置冻结。
+- 损坏文件自动清理，上传大小在执行解析前限制。
+- 后台处理状态自动轮询，无需手动刷新。
 
-## 技术架构
+## 架构
 
 ```text
 React + Vite
@@ -28,39 +38,44 @@ React + Vite
 FastAPI API
       |
       v
-Application Service
-  ContractService / EvaluationService
+Authentication + Permission Guard
       |
       v
-Workflow Agent
-  ReviewAgent
-      |
-      +--> Parsers: PyMuPDF / python-docx
-      +--> Retrieval: fields + evidence locator
-      +--> Rules: configurable deterministic checkers
-      +--> Tools: comparison / local file storage
+Application Services
+  Contract / Approval / Notification / Report / RuleSet
       |
       v
-SQLAlchemy 2.x
-SQLite (local) / PostgreSQL (Docker Compose)
+Workflow + Task Queue
+  ReviewAgent / ProcessingJob / Redis RQ
+      |
+      +--> PDF + DOCX parsers
+      +--> RapidOCR
+      +--> extraction + evidence retrieval
+      +--> versioned rules + comparison
+      +--> report generation
+      |
+      v
+PostgreSQL 16 / SQLite
+Redis
+Local File Storage
 ```
 
-模块边界：
+后端模块：
 
-- `backend/app/api/`：HTTP 路由和请求校验。
-- `backend/app/application/`：事务、权限、状态机、序列化。
-- `backend/app/workflow/`：审阅 Agent 编排。
-- `backend/app/parsers/`：PDF/DOCX 文本、页码和条款解析。
+- `backend/app/auth/`：密码、会话、登录限流和权限判断。
+- `backend/app/api/`：认证、合同、审批、通知、规则集、审计和评测接口。
+- `backend/app/application/`：合同、审批、通知、报告和规则集服务。
+- `backend/app/tasks/`：异步任务和 RQ/线程执行器。
+- `backend/app/parsers/`：PDF、DOCX 和 OCR。
 - `backend/app/retrieval/`：字段抽取与证据定位。
-- `backend/app/rules/`：规则定义和检查器。
-- `backend/app/tools/`：版本比较和文件存储。
-- `backend/app/services/`：初始化数据、离线评测。
-- `backend/evaluation/`：固定评测集和回归阈值。
-- `frontend/src/`：审阅工作台、审批、对比和治理界面。
+- `backend/app/rules/`：默认规则和确定性检查器。
+- `backend/app/services/`：初始化数据、规则集版本和离线评测。
+- `backend/migrations/`：Alembic 迁移。
+- `backend/evaluation/`：基线、60 份脱敏样例和回归阈值。
 
 ## 本地启动
 
-当前仓库已经包含 Python 虚拟环境时，可直接执行：
+安装依赖：
 
 ```powershell
 cd C:\Users\coisaion\Desktop\hetong
@@ -70,20 +85,28 @@ cd frontend
 npm ci
 npm run build
 cd ..
-
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000
 ```
 
-打开 [http://127.0.0.1:8000](http://127.0.0.1:8000)。FastAPI 文档位于 [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)。
+启动 API 并由 FastAPI 托管前端构建：
 
-本地默认使用 SQLite，数据库和原始文件保存在根目录 `data/`。首次启动会创建用户、规则和三份不同类型的演示合同。
+```powershell
+$env:PYTHONPATH = "backend"
+$env:TASK_MODE = "inline"
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+打开 [http://127.0.0.1:8000](http://127.0.0.1:8000)。API 文档位于 [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)。
+
+本地默认数据库为 `data/contract_review_v2.db`，原始文件保存在 `data/uploads/`，导出文件保存在 `data/exports/`。
 
 ### 前后端分离开发
 
 终端 1：
 
 ```powershell
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --reload --port 8000
+$env:PYTHONPATH = "backend"
+$env:TASK_MODE = "thread"
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --port 8000
 ```
 
 终端 2：
@@ -93,7 +116,69 @@ cd frontend
 npm run dev
 ```
 
-打开 [http://127.0.0.1:5173](http://127.0.0.1:5173)。Vite 会把 `/api` 代理到 `127.0.0.1:8000`。
+打开 [http://127.0.0.1:5173](http://127.0.0.1:5173)。
+
+## 演示账号
+
+所有演示账号密码均为 `Demo123!`。
+
+| 角色 | 邮箱 | 能力 |
+| --- | --- | --- |
+| 提交人 | `submitter@example.local` | 上传、查看自己的合同、修订、提交审批 |
+| 法务 | `legal@example.local` | 查看指派合同、风险处置、法务审批 |
+| 法务主管 | `lead@example.local` | 指派法务、催办、最终审批、查看全局审计 |
+| 财务 | `finance@example.local` | 处理高金额合同的财务审批节点 |
+| 管理员 | `admin@example.local` | 全部合同、规则治理、审计、离线评测 |
+
+## 多级审批规则
+
+默认审批路由是确定性的：
+
+- 普通合同：法务审批。
+- 高风险合同：法务 → 法务主管。
+- 采购或服务合同金额不低于 50 万：法务 → 财务 → 法务主管。
+
+审批步骤检查当前角色、指派人、步骤状态和合同提交人，不能通过修改前端绕过。
+
+## 风险继承
+
+上传修订版本后会重新执行 OCR、字段抽取和规则检查。若同一规则再次命中，并且原文证据规范化和相似度达到阈值，则继承上一版本的：
+
+- 风险状态。
+- 处置说明。
+- 处置人。
+- 来源风险和来源版本。
+
+如果风险证据发生实质变化，新风险重新回到待处理状态。
+
+## OCR
+
+PDF 默认先使用 PyMuPDF 提取文字。低文字量页面自动渲染为图像并调用 RapidOCR。系统记录：
+
+- 解析模式：`PDF_TEXT`、`PDF_MIXED`、`PDF_OCR`。
+- OCR 页数。
+- 平均 OCR 置信度。
+- 页级 OCR 标记和低置信度标记。
+- OCR 失败与解析告警。
+
+OCR 可通过以下环境变量控制：
+
+```text
+OCR_ENABLED=true
+OCR_MIN_CHARS_PER_PAGE=20
+```
+
+## 异步任务
+
+`TASK_MODE` 支持：
+
+- `inline`：请求内同步完成，适合测试。
+- `thread`：本地后台线程执行，适合单机演示。
+- `redis`：通过 Redis + RQ 执行，适合 Docker Compose 和多进程部署。
+
+`TASK_DELAY_SECONDS` 默认为 `0`，仅用于演示和自动化测试中稳定观察异步状态。
+
+上传接口先创建合同、版本和 `ProcessingJob`，再排队处理。失败任务保留原文件、错误原因和重试次数，可以从合同页面手动重试。
 
 ## Docker Compose
 
@@ -101,62 +186,85 @@ npm run dev
 docker compose up --build
 ```
 
-打开 [http://127.0.0.1:8080](http://127.0.0.1:8080)。Compose 使用 PostgreSQL 16、独立 API 容器、Nginx 前端和持久化文件卷。
+打开 [http://127.0.0.1:8080](http://127.0.0.1:8080)。
 
-## 演示身份
+Compose 包含：
 
-MVP 没有接入企业 SSO。前端通过 `X-User-Id` 请求头切换演示身份；这是明确的 MVP 边界，不应直接用于生产。
+- PostgreSQL 16 主数据库。
+- Redis 7 队列。
+- FastAPI API。
+- RQ Worker。
+- Nginx 托管前端并反向代理 `/api`。
+- PostgreSQL 与合同文件持久化卷。
 
-| 身份 | 用户 ID | 能力 |
-| --- | --- | --- |
-| 林知夏 | `user-submitter` | 上传、查看自己的合同、上传修订、提交审批 |
-| 周砚 | `user-legal` | 查看全部合同、处置风险、批准/拒绝/退回 |
-| 陈衡 | `user-admin` | 全部权限、规则维护、全局审计、离线评测 |
+API 容器启动时先执行 `alembic upgrade head`。
 
-接口调用示例：
+## 数据库迁移
+
+新数据库：
 
 ```powershell
-Invoke-RestMethod `
-  -Uri http://127.0.0.1:8000/api/contracts `
-  -Headers @{ "X-User-Id" = "user-legal" }
+cd backend
+$env:DATABASE_URL = "postgresql+psycopg://contract_review:contract_review@localhost:5432/contract_review"
+..\.venv\Scripts\alembic.exe upgrade head
 ```
 
-## 核心接口
-
-| 方法 | 路径 | 说明 |
-| --- | --- | --- |
-| `GET` | `/api/health` | 服务健康检查 |
-| `GET` | `/api/contracts` | 按角色返回合同组合 |
-| `POST` | `/api/contracts` | 上传合同并触发解析、抽取和规则审阅 |
-| `GET` | `/api/contracts/{id}` | 合同详情、当前版本、风险和审计 |
-| `POST` | `/api/contracts/{id}/submit` | 提交人工审批 |
-| `POST` | `/api/contracts/{id}/approvals` | 人工批准、拒绝或退回 |
-| `PATCH` | `/api/contracts/{id}/risks/{risk_id}` | 更新风险处置状态 |
-| `POST` | `/api/contracts/{id}/versions` | 上传修订版本并重新审阅 |
-| `GET` | `/api/contracts/{id}/versions/{no}/comparison` | 字段、条款和风险差异 |
-| `GET` | `/api/admin/rules` | 规则配置读取 |
-| `PATCH` | `/api/admin/rules/{id}` | 管理员更新规则 |
-| `GET` | `/api/audit-events` | 管理员查看全局审计 |
-| `POST` | `/api/evaluations/run` | 管理员运行离线评测 |
-
-## 离线评测
-
-内置评测集位于 `backend/evaluation/baseline.json`，回归门槛位于 `backend/evaluation/regression-baseline.json`。评测计算：
-
-- 字段准确率。
-- 风险项精确率、召回率和 F1。
-- 案例完全命中率。
-- 严重级别准确率。
-
-从 Web 进入“离线评测”并运行基线；也可以使用 CLI：
+V1 SQLite 导入到新的 V2 PostgreSQL 数据库：
 
 ```powershell
 cd C:\Users\coisaion\Desktop\hetong
 $env:PYTHONPATH = "backend"
+$env:DATABASE_URL = "postgresql+psycopg://contract_review:contract_review@localhost:5432/contract_review"
+.\.venv\Scripts\python.exe -m scripts.import_v1_sqlite .\data\contract_review.db
+```
+
+导入脚本会创建 V2 表、复制用户/规则/合同/版本/风险/审批/审计记录，并为演示用户建立可登录凭据。目标数据库必须为空，防止覆盖已有数据。
+
+## 审阅报告与修订备忘录
+
+合同详情页可导出：
+
+- 审阅报告 PDF。
+- 审阅报告 DOCX。
+- 修订备忘录 PDF。
+- 修订备忘录 DOCX。
+
+审阅报告包含字段、风险原文、页码、修改建议、风险处置和人工审批记录。修订备忘录包含字段、条款和风险变化。每次导出都会写入审计日志。
+
+## 规则集版本化
+
+规则集按合同类型维护：
+
+- `DRAFT`：草稿。
+- `TESTING`：已完成模拟，可发布。
+- `PUBLISHED`：生产版本，不可直接修改。
+- `ARCHIVED`：历史发布快照。
+
+发布前必须有历史合同模拟记录。合同版本保存执行时的 `rule_set_version_id`，因此后续规则变更不会篡改历史审阅结果。
+
+## 离线评测
+
+内置数据集：
+
+- `backend/evaluation/baseline.json`：4 个快速基线案例。
+- `backend/evaluation/pilot-redacted-60.json`：60 个 NDA、采购、服务脱敏样例。
+
+运行：
+
+```powershell
+cd C:\Users\coisaion\Desktop\hetong
+$env:PYTHONPATH = "backend"
+$env:DATABASE_URL = "sqlite:///./backend/data/evaluation.db"
 .\.venv\Scripts\python.exe -m scripts.run_evaluation
 ```
 
-命令在回归通过时返回 `0`，失败时返回 `1`，可直接接入 CI。
+Web 管理员的“离线评测”页面默认运行 60 份样例。指标包括：
+
+- 字段准确率。
+- 风险精确率、召回率、F1。
+- 案例完全命中率。
+- 严重级别准确率。
+- 回归阈值检查和 CI 退出码。
 
 ## 测试
 
@@ -165,54 +273,55 @@ $env:PYTHONPATH = "backend"
 ```powershell
 cd C:\Users\coisaion\Desktop\hetong
 $env:PYTHONPATH = "backend"
-.\.venv\Scripts\python.exe -m pytest backend\tests -q
+.\.venv\Scripts\python.exe -m pytest backend\tests -q --basetemp=.pytest-tmp
 ```
 
-覆盖 DOCX/PDF 上传、规则检查、审批权限、状态机、风险处置、版本对比、规则维护、审计、演示数据和离线回归。
+覆盖登录、会话、权限、异步处理、PDF/DOCX、扫描 PDF OCR、多级审批、法务指派、催办、通知、风险继承、PDF/DOCX 报告、规则集模拟发布、审计和 60 例评测。
 
-前端生产构建：
+前端构建：
 
 ```powershell
 cd frontend
 npm run build
 ```
 
-浏览器冒烟测试要求应用已在 `3344` 端口运行，或通过 `APP_URL` 指定：
+浏览器冒烟：
 
 ```powershell
 cd frontend
-$env:APP_URL = "http://127.0.0.1:8000"
+$env:APP_URL = "http://127.0.0.1:3344"
 npm run smoke:ui
 ```
 
-脚本使用本机 Chrome/Edge，验证桌面合同总览、高风险审阅、版本对比、规则库、离线评测、移动端布局、横向溢出和浏览器控制台错误，截图输出到 `screenshots/`。
+验证登录、通知、合同审阅、报告下载、多级审批、规则治理、离线评测、移动端布局、横向溢出和浏览器运行错误。截图输出到 `screenshots/`。
 
 ## 关键假设与边界
 
-1. 本地默认 SQLite 是为了零依赖演示；生产基线使用 Compose 中的 PostgreSQL。
-2. 第一版只支持文字型 PDF、DOCX 和三类合同：NDA、采购合同、服务合同。扫描 PDF 的 OCR 留到后续阶段。
-3. DOCX 没有可靠的固定分页信息，因此按约 2200 字符估算页数；PDF 使用实际页数。
-4. 字段抽取和规则检查采用可解释的确定性实现，不调用外部大模型。这样可以离线运行、复现评测并定位证据。
-5. 原文引用和页码来自解析文本。复杂表格、文本框、批注和合并单元格可能降低抽取准确率。
-6. 规则是 MVP 起点，不构成法律意见。审批角色、阈值和规则文本必须由企业法务确认后再用于真实业务。
-7. 用户身份通过 `X-User-Id` 模拟，没有密码、会话、SSO 或数据隔离。接入生产前必须替换为真实认证与授权。
-8. 原始文件不可覆盖。每次修订创建新文件和新版本记录，首个版本的比对会返回明确错误。
-9. 数据库时间采用 UTC，Web 展示使用浏览器本地时区。
-10. 文件目前保存在本地目录或 Docker 卷；生产环境应改用对象存储并增加恶意文件扫描、加密和保留策略。
+1. 本地开发默认 SQLite，正式部署使用 PostgreSQL 16。SQLite 只用于测试和单机演示。
+2. OpenAI 或其他外部大模型未接入。字段抽取和风险规则是可解释的确定性实现，便于离线运行和回归。
+3. RapidOCR 使用本地模型，不把合同文件上传第三方服务。
+4. 当前评测集包含 60 个脱敏法律文本样例，组织和标识均为合成数据；仓库中没有客户真实合同。
+5. 规则是 V2 试点基线，不构成法律意见。企业法务应确认本地规则、金额阈值和审批路由。
+6. 登录使用账号密码和 scrypt，未接入企业 SSO。生产接入时应替换为 OIDC/SAML 或企业身份网关。
+7. 登录限流为单进程内存实现。多进程生产环境应迁移到 Redis 或网关限流。
+8. 文件本地保存，生产应迁移到 MinIO/S3，并增加恶意文件扫描、加密和保留策略。
+9. 审计记录当前可查询、不可在业务界面修改，但未实现外部 WORM 存储或区块链式防篡改。
+10. 第一版不包含 Word 插件、电子签章、自动法律结论、自动批准、自动覆盖原合同、多租户、Kubernetes 或 pgvector。
 
 ## 目录速览
 
 ```text
 backend/
   app/
-    api/ application/ parsers/ retrieval/ rules/ services/ tools/ workflow/
+    api/ application/ auth/ parsers/ retrieval/ rules/ services/ tasks/ tools/ workflow/
   evaluation/
+  migrations/
   scripts/
   tests/
 frontend/
+  scripts/smoke-ui.mjs
   src/components/
   src/lib/
-  scripts/smoke-ui.mjs
 docker-compose.yml
 README.md
 ```

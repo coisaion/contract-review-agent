@@ -1,10 +1,20 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
+import time
 
 import fitz
+import pytest
+from fastapi.testclient import TestClient
 
-from tests.conftest import make_docx
+import app.application.contract_service as contract_service_module
+import app.parsers.document_parser as document_parser_module
+from app.config import Settings
+from app.main import create_app
+from app.models import Contract, ProcessingJob
+from app.parsers.ocr import OcrResult, OcrTimeoutError, ocr_image_bytes_hard_timeout
+from tests.conftest import login, make_docx
 
 
 NDA_TEXT = """
@@ -21,31 +31,35 @@ NDA_TEXT = """
 双方应友好协商解决争议。
 """
 
-NDA_REVISED = """
-双向保密协议
+NDA_REVISED_SAME_RISK = NDA_TEXT.replace(
+    "保密信息指双方在合作中披露并标注为保密的技术和经营信息。",
+    "保密信息指双方在合作中披露并标注为保密的技术、经营信息和报价。",
+)
+
+PROCUREMENT_TEXT = """
+采购合同
 甲方：上海启明科技有限公司
-乙方：北京远山数据有限公司
-第一条 保密信息
-保密信息指双方在合作中披露并标注为保密的技术和经营信息，包括技术资料和报价。
-第二条 保密期限
-保密期限为三年。
-第三条 例外与返还
-已公开、已合法持有或独立开发的信息不属于保密信息。合同终止后应返还或销毁资料。
-第四条 人员与救济
-可向确有必要的员工和顾问披露，并施加同等保密义务。违约方应承担损失赔偿，另一方可申请禁令。
-第五条 责任上限与法律
-累计赔偿责任不超过合同总金额。本协议适用中华人民共和国法律。
+乙方：江南精密制造有限公司
+第一条 合同标的
+乙方向甲方供应精密传感器组件，合同金额：人民币1,280,000元。
+第二条 付款
+甲方应在收到发票后90日内支付货款。
+第三条 期限
+本合同自动续约，期限届满前60日未通知不续约的自动续期。
+第四条 责任
+供应商承担无限责任。
+第五条 争议解决
+双方应友好协商解决争议。
 """
 
 
-def upload(client, headers, text=NDA_TEXT, filename="nda.docx"):
+def upload(client, text=NDA_TEXT, contract_type="NDA", title="测试保密协议"):
     response = client.post(
         "/api/contracts",
-        headers=headers,
-        data={"title": "测试保密协议", "contract_type_hint": "NDA"},
+        data={"title": title, "contract_type_hint": contract_type},
         files={
             "file": (
-                filename,
+                "contract.docx",
                 make_docx(text),
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             )
@@ -55,141 +69,601 @@ def upload(client, headers, text=NDA_TEXT, filename="nda.docx"):
     return response.json()
 
 
-def test_health_users_and_rules(client, admin_headers):
-    health = client.get("/api/health")
-    assert health.status_code == 200
-    assert health.json()["status"] == "ok"
-
-    users = client.get("/api/users", headers=admin_headers)
-    assert users.status_code == 200
-    assert {item["role"] for item in users.json()} == {"submitter", "legal", "admin"}
-
-    rules = client.get("/api/rules", headers=admin_headers)
-    assert rules.status_code == 200
-    assert 20 <= len(rules.json()) <= 30
-
-
-def test_upload_submit_and_approve(client, submitter_headers, legal_headers):
-    contract = upload(client, submitter_headers)
-    assert contract["status"] == "DRAFT"
-    assert contract["contract_type"] == "NDA"
-    assert contract["current_version"]["risk_score"] > 0
-    assert any(
-        item["rule_code"] == "NDA-TERM"
-        for item in contract["current_version"]["risks"]
+def test_auth_required_login_me_and_logout(client):
+    assert client.get("/api/contracts").status_code == 401
+    login_response = client.post(
+        "/api/auth/login",
+        json={"email": "submitter@example.local", "password": "Demo123!"},
     )
+    assert "httponly" in login_response.headers["set-cookie"].lower()
+    user = login_response.json()["user"]
+    assert user["email"] == "submitter@example.local"
+    me = client.get("/api/auth/me")
+    assert me.status_code == 200
+    assert me.json()["user"]["role"] == "submitter"
+    assert client.post("/api/auth/logout").status_code == 200
+    assert client.get("/api/auth/me").status_code == 401
 
-    pending = client.post(
+
+def test_login_failure_is_generic(client):
+    response = client.post(
+        "/api/auth/login",
+        json={"email": "submitter@example.local", "password": "wrong-password"},
+    )
+    assert response.status_code == 401
+    assert response.json()["detail"] == "邮箱或密码错误"
+
+
+def test_async_upload_review_and_reports(client):
+    login(client, "submitter")
+    contract = upload(client)
+    assert contract["processing_status"] == "COMPLETED"
+    assert contract["current_version"]["parse_mode"] == "DOCX_TEXT"
+    assert contract["current_version"]["rule_set_version_id"]
+    assert contract["processing_jobs"][0]["status"] == "COMPLETED"
+    assert any(item["rule_code"] == "NDA-TERM" for item in contract["current_version"]["risks"])
+
+    pdf = client.get(f"/api/contracts/{contract['id']}/reports/review?output_format=pdf")
+    assert pdf.status_code == 200
+    assert pdf.headers["content-type"].startswith("application/pdf")
+    assert pdf.content.startswith(b"%PDF")
+    docx = client.get(f"/api/contracts/{contract['id']}/reports/review?output_format=docx")
+    assert docx.status_code == 200
+    assert docx.content.startswith(b"PK")
+    detail = client.get(f"/api/contracts/{contract['id']}").json()
+    assert any(item["action"] == "REPORT_EXPORTED" for item in detail["audit_events"])
+    memo = client.get(f"/api/contracts/{contract['id']}/reports/memo?output_format=pdf")
+    assert memo.status_code == 409
+    assert not list(client.app.state.settings.export_dir.glob("*"))
+
+
+def test_multi_level_approval_assignment_reminder_and_notifications(client):
+    login(client, "submitter")
+    contract = upload(client, PROCUREMENT_TEXT, "PROCUREMENT", "高金额采购合同")
+    due = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat()
+    submitted = client.post(
         f"/api/contracts/{contract['id']}/submit",
-        headers=submitter_headers,
-        json={"comment": "请法务审阅十年保密期限。"},
+        json={"comment": "请法务与财务审阅。", "due_at": due},
     )
-    assert pending.status_code == 200, pending.text
-    assert pending.json()["status"] == "PENDING_REVIEW"
+    assert submitted.status_code == 200, submitted.text
+    payload = submitted.json()
+    assert payload["status"] == "PENDING_REVIEW"
+    assert [step["role_required"] for step in payload["approval_steps"]] == [
+        "legal",
+        "finance",
+        "legal_lead",
+    ]
 
-    forbidden = client.post(
+    login(client, "legal")
+    legal_decision = client.post(
         f"/api/contracts/{contract['id']}/approvals",
-        headers=submitter_headers,
-        json={"decision": "APPROVED", "comment": "自行批准"},
+        json={"decision": "APPROVED", "comment": "法务条款已确认。"},
     )
-    assert forbidden.status_code == 403
+    assert legal_decision.status_code == 201, legal_decision.text
+    assert legal_decision.json()["current_approval_step"]["role_required"] == "finance"
+    login(client, "finance")
+    assert (
+        client.post(
+            f"/api/contracts/{contract['id']}/remind",
+            json={"message": "财务越权催办"},
+        ).status_code
+        == 403
+    )
+    finance_decision = client.post(
+        f"/api/contracts/{contract['id']}/approvals",
+        json={"decision": "APPROVED", "comment": "预算与付款条件已确认。"},
+    )
+    assert finance_decision.status_code == 201
+    assert finance_decision.json()["current_approval_step"]["role_required"] == "legal_lead"
 
+    login(client, "legal_lead")
+    assert (
+        client.post(
+            f"/api/contracts/{contract['id']}/remind",
+            json={"message": "请尽快完成主管审批。"},
+        ).status_code
+        == 200
+    )
     approved = client.post(
         f"/api/contracts/{contract['id']}/approvals",
-        headers=legal_headers,
-        json={"decision": "APPROVED", "comment": "条款已确认，同意签署。"},
+        json={"decision": "APPROVED", "comment": "同意签署。"},
     )
-    assert approved.status_code == 201, approved.text
-    payload = approved.json()
-    assert payload["status"] == "APPROVED"
-    assert payload["approvals"][0]["decision"] == "APPROVED"
-    assert any(item["action"] == "APPROVAL_APPROVED" for item in payload["audit_events"])
+    assert approved.status_code == 201
+    assert approved.json()["status"] == "APPROVED"
+    notifications = client.get("/api/notifications")
+    assert notifications.status_code == 200
+    assert notifications.json()["unread_count"] >= 1
 
 
-def test_revision_comparison_and_risk_workflow(client, submitter_headers, legal_headers):
-    contract = upload(client, submitter_headers)
-    second = client.post(
+def test_legal_lead_can_assign_legal(client):
+    login(client, "submitter")
+    contract = upload(client)
+    client.post(
+        f"/api/contracts/{contract['id']}/submit",
+        json={"comment": "提交审批"},
+    )
+    login(client, "legal_lead")
+    users = client.get("/api/users").json()
+    legal = next(item for item in users if item["role"] == "legal")
+    response = client.patch(
+        f"/api/contracts/{contract['id']}/assignment",
+        json={
+            "assigned_legal_id": legal["id"],
+            "due_at": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["assigned_legal"]["id"] == legal["id"]
+
+
+def test_submit_rejects_missing_wrong_role_or_inactive_legal(client):
+    login(client, "submitter")
+    missing = upload(client, title="缺失法务")
+    response = client.post(
+        f"/api/contracts/{missing['id']}/submit",
+        json={"comment": "指定法务", "assigned_legal_id": "missing-user"},
+    )
+    assert response.status_code == 422
+    detail = client.get(f"/api/contracts/{missing['id']}").json()
+    assert detail["status"] == "DRAFT"
+    assert detail["approval_round"] == 0
+    wrong_role = upload(client, title="角色错误")
+    response = client.post(
+        f"/api/contracts/{wrong_role['id']}/submit",
+        json={"comment": "指定法务", "assigned_legal_id": "user-admin"},
+    )
+    assert response.status_code == 422
+
+
+def test_risk_status_is_inherited_across_versions(client):
+    login(client, "submitter")
+    contract = upload(client)
+    risk = next(
+        item
+        for item in contract["current_version"]["risks"]
+        if item["rule_code"] == "NDA-TERM"
+    )
+    login(client, "legal")
+    updated = client.patch(
+        f"/api/contracts/{contract['id']}/risks/{risk['id']}",
+        json={"status": "ACCEPTED", "note": "业务负责人已确认十年期限。"},
+    )
+    assert updated.status_code == 200
+    login(client, "submitter")
+    revised = client.post(
         f"/api/contracts/{contract['id']}/versions",
-        headers=submitter_headers,
         data={"contract_type_hint": "NDA"},
         files={
             "file": (
-                "nda-v2.docx",
-                make_docx(NDA_REVISED),
+                "contract-v2.docx",
+                make_docx(NDA_REVISED_SAME_RISK),
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             )
         },
     )
-    assert second.status_code == 200, second.text
-    payload = second.json()
-    assert payload["latest_version_no"] == 2
-    assert payload["status"] == "DRAFT"
-
-    comparison = client.get(
-        f"/api/contracts/{contract['id']}/versions/2/comparison",
-        headers=submitter_headers,
-    )
-    assert comparison.status_code == 200
-    comparison_payload = comparison.json()
-    changed_keys = {item["key"] for item in comparison_payload["fields"]}
-    assert "confidentiality_term" in changed_keys
-    assert comparison_payload["summary"]["clause_modified"] >= 1
-    assert comparison_payload["summary"]["risk_resolved"] >= 1
-
-    current_risk = payload["current_version"]["risks"][0]
-    updated = client.patch(
-        f"/api/contracts/{contract['id']}/risks/{current_risk['id']}",
-        headers=legal_headers,
-        json={"status": "ACCEPTED", "note": "已由业务负责人确认。"},
-    )
-    assert updated.status_code == 200, updated.text
-    risk = next(
+    assert revised.status_code == 200, revised.text
+    inherited = next(
         item
-        for item in updated.json()["current_version"]["risks"]
-        if item["id"] == current_risk["id"]
+        for item in revised.json()["current_version"]["risks"]
+        if item["rule_code"] == "NDA-TERM"
     )
-    assert risk["status"] == "ACCEPTED"
+    assert inherited["status"] == "ACCEPTED"
+    assert inherited["inherited_from_risk_id"] == risk["id"]
+    assert inherited["inherited_from_version_id"] == contract["current_version"]["id"]
+    memo = client.get(
+        f"/api/contracts/{contract['id']}/reports/memo?output_format=docx"
+    )
+    assert memo.status_code == 200
+    assert memo.content.startswith(b"PK")
 
 
-def test_legal_cannot_upload_and_validation_errors(client, legal_headers):
+def test_permissions_and_pdf_text(client):
+    login(client, "legal")
     response = client.post(
         "/api/contracts",
-        headers=legal_headers,
-        data={"title": "无权限上传", "contract_type_hint": "NDA"},
-        files={"file": ("nda.docx", make_docx(NDA_TEXT), "application/octet-stream")},
+        data={"title": "无权限", "contract_type_hint": "NDA"},
+        files={
+            "file": (
+                "nda.docx",
+                make_docx(NDA_TEXT),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
     )
     assert response.status_code == 403
-
-    invalid_type = client.post(
-        "/api/contracts",
-        headers={"X-User-Id": "user-submitter"},
-        data={"title": "错误类型", "contract_type_hint": "LEASE"},
-        files={"file": ("nda.docx", make_docx(NDA_TEXT), "application/octet-stream")},
-    )
-    assert invalid_type.status_code == 422
-
-
-def test_pdf_text_upload(client, submitter_headers):
+    login(client, "submitter")
     document = fitz.open()
     page = document.new_page()
     page.insert_text(
         (72, 72),
-        "SERVICE AGREEMENT\nParty A: Shanghai Qiming\nParty B: Beijing Yuanshan\n"
-        "The parties agree that this service agreement is governed by the laws of "
-        "the People's Republic of China. The service fee is payable within 30 days.",
-        fontsize=11,
+        "SERVICE AGREEMENT\nParty A: Example A\nParty B: Example B\n"
+        "The service agreement is governed by the laws of the People's Republic of China. "
+        "The service fee is payable within 30 days.",
+        fontsize=10,
     )
     pdf_bytes = document.tobytes()
     document.close()
-
     response = client.post(
         "/api/contracts",
-        headers=submitter_headers,
         data={"title": "PDF 服务合同", "contract_type_hint": "SERVICE"},
         files={"file": ("service.pdf", BytesIO(pdf_bytes), "application/pdf")},
     )
     assert response.status_code == 201, response.text
+    assert response.json()["current_version"]["parse_mode"] == "PDF_TEXT"
+
+
+def test_pending_contract_cannot_upload_new_version(client):
+    login(client, "submitter")
+    contract = upload(client)
+    submitted = client.post(
+        f"/api/contracts/{contract['id']}/submit",
+        json={"comment": "提交审批"},
+    )
+    assert submitted.status_code == 200
+    files_before = list(
+        (client.app.state.settings.data_dir / "uploads").rglob("*.*")
+    )
+    response = client.post(
+        f"/api/contracts/{contract['id']}/versions",
+        data={"contract_type_hint": "NDA"},
+        files={
+            "file": (
+                "nda-v2.docx",
+                make_docx(NDA_REVISED_SAME_RISK),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert response.status_code == 409
+    assert "审批中" in response.json()["detail"]
+    files_after = list(
+        (client.app.state.settings.data_dir / "uploads").rglob("*.*")
+    )
+    assert files_after == files_before
+    detail = client.get(f"/api/contracts/{contract['id']}").json()
+    assert detail["status"] == "PENDING_REVIEW"
+    assert detail["latest_version_no"] == 1
+
+
+def test_revision_parse_failure_rolls_back_to_previous_version(client):
+    login(client, "submitter")
+    contract = upload(client)
+    response = client.post(
+        f"/api/contracts/{contract['id']}/versions",
+        data={"contract_type_hint": "NDA"},
+        files={
+            "file": (
+                "broken-v2.docx",
+                b"PK\x03\x04broken-office-package",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert response.status_code == 422
+    detail = client.get(f"/api/contracts/{contract['id']}").json()
+    assert detail["status"] == "DRAFT"
+    assert detail["processing_status"] == "COMPLETED"
+    assert detail["latest_version_no"] == 1
+    assert detail["version_count"] == 1
+    assert not list((client.app.state.settings.data_dir / "uploads").rglob("broken-v2*"))
+
+
+def test_approved_contract_risk_is_immutable(client):
+    login(client, "submitter")
+    contract = upload(client)
+    client.post(
+        f"/api/contracts/{contract['id']}/submit",
+        json={"comment": "提交审批"},
+    )
+    login(client, "legal")
+    first_approval = client.post(
+        f"/api/contracts/{contract['id']}/approvals",
+        json={"decision": "APPROVED", "comment": "同意签署。"},
+    )
+    assert first_approval.status_code == 201
+    login(client, "legal_lead")
+    approved = client.post(
+        f"/api/contracts/{contract['id']}/approvals",
+        json={"decision": "APPROVED", "comment": "主管确认。"},
+    )
+    assert approved.status_code == 201
+    assert approved.json()["status"] == "APPROVED"
+    risk = approved.json()["current_version"]["risks"][0]
+    updated = client.patch(
+        f"/api/contracts/{contract['id']}/risks/{risk['id']}",
+        json={"status": "ACCEPTED", "note": "试图修改已批准版本"},
+    )
+    assert updated.status_code == 409
+    assert "最终审批结论" in updated.json()["detail"]
+    detail = client.get(f"/api/contracts/{contract['id']}").json()
+    current_risk = next(
+        item for item in detail["current_version"]["risks"] if item["id"] == risk["id"]
+    )
+    assert current_risk["status"] == "OPEN"
+
+
+def test_corrupt_docx_returns_422_and_removes_file(client):
+    login(client, "submitter")
+    upload_root = client.app.state.settings.data_dir / "uploads"
+    response = client.post(
+        "/api/contracts",
+        data={"title": "损坏文件", "contract_type_hint": "NDA"},
+        files={
+            "file": (
+                "corrupt.docx",
+                b"PK\x03\x04this-is-not-a-valid-office-package",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert response.status_code == 422
+    assert "损坏" in response.json()["detail"] or "无法读取" in response.json()["detail"]
+    assert not list(upload_root.rglob("*.docx"))
+    assert client.get("/api/contracts").json() == []
+
+
+def test_upload_size_limit_is_checked_before_parsing(tmp_path):
+    settings = Settings(
+        seed_demo=False,
+        database_url=f"sqlite:///{(tmp_path / 'limit.db').as_posix()}",
+        data_dir=tmp_path / "data",
+        task_mode="inline",
+        max_upload_mb=1,
+    )
+    app = create_app(settings)
+    with TestClient(app) as limited_client:
+        login(limited_client, "submitter")
+        response = limited_client.post(
+            "/api/contracts",
+            data={"title": "超大文件", "contract_type_hint": "NDA"},
+            files={
+                "file": (
+                    "large.docx",
+                    b"PK" + (b"\0" * (1024 * 1024)),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        )
+        assert response.status_code == 413
+        assert "1 MB" in response.json()["detail"]
+        assert not list((tmp_path / "data" / "uploads").rglob("*.docx"))
+
+
+def test_whitespace_required_comments_and_risk_notes_are_rejected(client):
+    login(client, "submitter")
+    contract = upload(client)
+    blank_submit = client.post(
+        f"/api/contracts/{contract['id']}/submit",
+        json={"comment": "   "},
+    )
+    assert blank_submit.status_code == 422
+    submit = client.post(
+        f"/api/contracts/{contract['id']}/submit",
+        json={"comment": "请审阅"},
+    )
+    assert submit.status_code == 200
+    login(client, "legal")
+    blank_approval = client.post(
+        f"/api/contracts/{contract['id']}/approvals",
+        json={"decision": "APPROVED", "comment": "  "},
+    )
+    assert blank_approval.status_code == 422
+    detail = client.get(f"/api/contracts/{contract['id']}").json()
+    risk = detail["current_version"]["risks"][0]
+    blank_risk_note = client.patch(
+        f"/api/contracts/{contract['id']}/risks/{risk['id']}",
+        json={"status": "ACCEPTED", "note": "   "},
+    )
+    assert blank_risk_note.status_code == 422
+
+
+def test_long_single_paragraph_docx_uses_estimated_pages(client):
+    login(client, "submitter")
+    sentence = "本条款用于验证长段落合同的分页与页码定位，双方应遵守约定。"
+    long_paragraph = (sentence * 400)[:8004]
+    response = client.post(
+        "/api/contracts",
+        data={"title": "长段落 NDA", "contract_type_hint": "NDA"},
+        files={
+            "file": (
+                "long-paragraph.docx",
+                make_docx(long_paragraph),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert response.status_code == 201, response.text
     payload = response.json()
-    assert payload["current_version"]["parse_mode"] == "PDF_TEXT"
-    assert payload["page_count"] == 1
-    assert payload["contract_type"] == "SERVICE"
+    assert payload["page_count"] >= 4
+    assert max(item["page"] for item in payload["current_version"]["clauses"]) > 1
+
+
+def test_failed_task_can_only_be_claimed_once_for_retry(client):
+    login(client, "submitter")
+    contract = upload(client)
+    job_id = contract["processing_jobs"][0]["id"]
+    with client.app.state.session_factory() as db:
+        job = db.get(ProcessingJob, job_id)
+        current_contract = db.get(Contract, contract["id"])
+        job.status = "FAILED"
+        job.error = "temporary failure"
+        current_contract.processing_status = "FAILED"
+        db.commit()
+    first = client.post(
+        f"/api/contracts/{contract['id']}/processing/{job_id}/retry"
+    )
+    assert first.status_code == 200, first.text
+    second = client.post(
+        f"/api/contracts/{contract['id']}/processing/{job_id}/retry"
+    )
+    assert second.status_code == 409
+
+
+def test_pdf_page_limit_rejects_before_analysis(tmp_path):
+    settings = Settings(
+        seed_demo=False,
+        database_url=f"sqlite:///{(tmp_path / 'page-limit.db').as_posix()}",
+        data_dir=tmp_path / "data",
+        task_mode="inline",
+        max_document_pages=1,
+    )
+    app = create_app(settings)
+    document = fitz.open()
+    for page_no in range(2):
+        page = document.new_page()
+        page.insert_text(
+            (72, 72),
+            f"NDA agreement page {page_no + 1}. This confidential agreement is governed by law.",
+            fontsize=11,
+        )
+    pdf_bytes = document.tobytes()
+    document.close()
+    with TestClient(app) as limited_client:
+        login(limited_client, "submitter")
+        response = limited_client.post(
+            "/api/contracts",
+            data={"title": "超页数 PDF", "contract_type_hint": "NDA"},
+            files={"file": ("too-many-pages.pdf", BytesIO(pdf_bytes), "application/pdf")},
+        )
+        assert response.status_code == 422
+        assert "页数超过" in response.json()["detail"]
+        assert not list((tmp_path / "data" / "uploads").rglob("*.pdf"))
+
+
+def test_ocr_page_limit_is_enforced(tmp_path, monkeypatch):
+    ocr_calls = []
+
+    def empty_ocr(_bytes, timeout_seconds):
+        ocr_calls.append(1)
+        return OcrResult(text="", confidence=0.0, line_count=0)
+
+    monkeypatch.setattr(
+        document_parser_module,
+        "ocr_image_bytes_hard_timeout",
+        empty_ocr,
+    )
+    settings = Settings(
+        seed_demo=False,
+        database_url=f"sqlite:///{(tmp_path / 'ocr-limit.db').as_posix()}",
+        data_dir=tmp_path / "data",
+        task_mode="inline",
+        max_ocr_pages=1,
+    )
+    app = create_app(settings)
+    document = fitz.open()
+    for _ in range(5):
+        document.new_page()
+    pdf_bytes = document.tobytes()
+    document.close()
+    with TestClient(app) as limited_client:
+        login(limited_client, "submitter")
+        response = limited_client.post(
+            "/api/contracts",
+            data={"title": "超 OCR 页数", "contract_type_hint": "NDA"},
+            files={"file": ("ocr-pages.pdf", BytesIO(pdf_bytes), "application/pdf")},
+        )
+        assert response.status_code == 422
+        assert "OCR 的页数超过" in response.json()["detail"]
+        assert len(ocr_calls) == 1
+
+
+def test_single_ocr_call_is_hard_terminated_at_deadline():
+    started = time.monotonic()
+    with pytest.raises(OcrTimeoutError):
+        ocr_image_bytes_hard_timeout(
+            b"test-image",
+            0.15,
+            test_delay_seconds=1.0,
+        )
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.8
+
+
+def test_docx_uncompressed_size_limit(tmp_path):
+    settings = Settings(
+        seed_demo=False,
+        database_url=f"sqlite:///{(tmp_path / 'docx-limit.db').as_posix()}",
+        data_dir=tmp_path / "data",
+        task_mode="inline",
+        max_docx_uncompressed_mb=1,
+    )
+    app = create_app(settings)
+    with TestClient(app) as limited_client:
+        login(limited_client, "submitter")
+        response = limited_client.post(
+            "/api/contracts",
+            data={"title": "高压缩 DOCX", "contract_type_hint": "NDA"},
+            files={
+                "file": (
+                    "compressed.docx",
+                    make_docx("NDA " + ("A" * 1_300_000)),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        )
+        assert response.status_code == 422
+        assert "解压后体积超过" in response.json()["detail"]
+
+
+def test_inline_task_timeout_recovers_failed_upload(tmp_path, monkeypatch):
+    original_analyze = contract_service_module.ReviewAgent.analyze
+
+    def slow_analyze(self, *args, **kwargs):
+        time.sleep(0.05)
+        return original_analyze(self, *args, **kwargs)
+
+    monkeypatch.setattr(contract_service_module.ReviewAgent, "analyze", slow_analyze)
+    settings = Settings(
+        seed_demo=False,
+        database_url=f"sqlite:///{(tmp_path / 'timeout.db').as_posix()}",
+        data_dir=tmp_path / "data",
+        task_mode="inline",
+        task_timeout_seconds=0.01,
+    )
+    app = create_app(settings)
+    with TestClient(app) as limited_client:
+        login(limited_client, "submitter")
+        response = limited_client.post(
+            "/api/contracts",
+            data={"title": "超时合同", "contract_type_hint": "NDA"},
+            files={
+                "file": (
+                    "timeout.docx",
+                    make_docx(NDA_TEXT),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        )
+        assert response.status_code == 422
+        assert "超时" in response.json()["detail"]
+        assert limited_client.get("/api/contracts").json() == []
+
+
+def test_scanned_pdf_is_processed_with_ocr(client):
+    source = fitz.open()
+    source_page = source.new_page()
+    source_page.insert_text(
+        (72, 72),
+        "NDA AGREEMENT\nThis confidential agreement is governed by the laws of China.",
+        fontsize=20,
+    )
+    pixmap = source_page.get_pixmap(matrix=fitz.Matrix(2, 2))
+    image_bytes = pixmap.tobytes("png")
+    scanned = fitz.open()
+    scanned_page = scanned.new_page(width=source_page.rect.width, height=source_page.rect.height)
+    scanned_page.insert_image(scanned_page.rect, stream=image_bytes)
+    scanned_bytes = scanned.tobytes()
+    source.close()
+    scanned.close()
+
+    login(client, "submitter")
+    response = client.post(
+        "/api/contracts",
+        data={"title": "扫描 NDA", "contract_type_hint": "NDA"},
+        files={"file": ("scanned.pdf", BytesIO(scanned_bytes), "application/pdf")},
+    )
+    assert response.status_code == 201, response.text
+    payload = response.json()["current_version"]
+    assert payload["parse_mode"] == "PDF_OCR"
+    assert payload["ocr_page_count"] == 1
+    assert payload["ocr_confidence"] and payload["ocr_confidence"] > 0.5

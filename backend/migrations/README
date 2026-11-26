@@ -1,0 +1,10 @@
+V2 uses Alembic for schema management.
+
+New database:
+    alembic upgrade head
+
+Existing V1 SQLite database:
+    1. Back up the V1 database.
+    2. Set DATABASE_URL to a new, empty PostgreSQL database.
+    3. Run `python -m scripts.import_v1_sqlite <v1.sqlite>` from backend/.
+    4. Run `alembic stamp 0001_v2_baseline`.

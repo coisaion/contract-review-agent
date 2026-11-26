@@ -11,10 +11,14 @@ import {
   Filter,
   History,
   LoaderCircle,
+  PlayCircle,
   Play,
+  Plus,
+  Save,
   Search,
   Settings2,
   ShieldCheck,
+  TestTube2,
 } from "lucide-react";
 import {
   ACTION_LABELS,
@@ -380,7 +384,7 @@ export function EvaluationPanel({ evaluation, loading, onRun }) {
         </div>
         <button type="button" className="button button-primary" onClick={run} disabled={running}>
           {running ? <LoaderCircle size={17} className="spin" /> : <Play size={17} />}
-          {running ? "正在运行" : "运行基线评测"}
+          {running ? "正在运行" : "运行 60 例评测"}
         </button>
       </section>
 
@@ -391,7 +395,7 @@ export function EvaluationPanel({ evaluation, loading, onRun }) {
         <EmptyState
           icon={Activity}
           title="尚未运行评测"
-          description="运行内置 baseline.json，验证当前规则与抽取器是否满足回归门槛。"
+          description="运行 60 份脱敏合同样例，验证字段抽取、风险识别和回归门槛。"
           action={<button type="button" className="button button-secondary" onClick={run}>运行首次评测</button>}
         />
       ) : (
@@ -469,6 +473,257 @@ export function EvaluationPanel({ evaluation, loading, onRun }) {
           </section>
         </>
       )}
+    </div>
+  );
+}
+
+export function RuleGovernancePanel({
+  ruleSets,
+  contracts,
+  loading,
+  onCreateDraft,
+  onUpdateDraft,
+  onSimulate,
+  onPublish,
+}) {
+  const [type, setType] = useState("NDA");
+  const [createOpen, setCreateOpen] = useState(false);
+  const [draftName, setDraftName] = useState("");
+  const [draftNotes, setDraftNotes] = useState("");
+  const [selectedVersion, setSelectedVersion] = useState(null);
+  const [rulesText, setRulesText] = useState("");
+  const [simulation, setSimulation] = useState(null);
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+
+  const activeSet = ruleSets.find((item) => item.contract_type === type);
+  const versions = [...(activeSet?.versions || [])].sort((a, b) => b.version_no - a.version_no);
+  const published = versions.find((item) => item.status === "PUBLISHED");
+  const drafts = versions.filter((item) => ["DRAFT", "TESTING"].includes(item.status));
+
+  function openVersion(version) {
+    setSelectedVersion(version);
+    setRulesText("");
+    setSimulation(null);
+    setError("");
+  }
+
+  async function createDraft(event) {
+    event.preventDefault();
+    setBusy("create");
+    setError("");
+    try {
+      const created = await onCreateDraft(type, {
+        baseVersionId: published?.id,
+        name: draftName,
+        notes: draftNotes,
+      });
+      setCreateOpen(false);
+      setDraftName("");
+      setDraftNotes("");
+      openVersion(created);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function saveDraft() {
+    setBusy("save");
+    setError("");
+    try {
+      const parsed = JSON.parse(rulesText);
+      const updated = await onUpdateDraft(selectedVersion.id, { rules: parsed });
+      openVersion(updated);
+    } catch (err) {
+      setError(err.message || "规则 JSON 无法保存。");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function runSimulation() {
+    setBusy("simulate");
+    setError("");
+    try {
+      const result = await onSimulate(selectedVersion.id);
+      setSimulation(result);
+      setSelectedVersion({ ...selectedVersion, status: "TESTING" });
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function publishDraft() {
+    setBusy("publish");
+    setError("");
+    try {
+      await onPublish(selectedVersion.id, "历史合同模拟完成后发布");
+      setSelectedVersion(null);
+      setSimulation(null);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy("");
+    }
+  }
+
+  return (
+    <div className="admin-page rule-governance page-enter">
+      <section className="page-command">
+        <div>
+          <span className="eyebrow">RULE SET VERSIONING</span>
+          <h1>规则集治理</h1>
+          <p>草稿不可直接影响生产规则；必须完成历史合同模拟后才能发布。</p>
+        </div>
+        <button type="button" className="button button-primary" onClick={() => setCreateOpen(true)}>
+          <Plus size={17} /> 创建草稿
+        </button>
+      </section>
+
+      <div className="admin-toolbar">
+        <div className="segmented-control">
+          {TYPE_ORDER.map((item) => (
+            <button type="button" key={item} className={type === item ? "active" : ""} onClick={() => setType(item)}>
+              {TYPE_LABELS[item]}
+              <span>{ruleSets.find((set) => set.contract_type === item)?.versions.length || 0}</span>
+            </button>
+          ))}
+        </div>
+        <div className="rule-publish-state">
+          <ShieldCheck size={16} />
+          <span>当前生产版本</span>
+          <strong>{published ? `v${published.version_no} · ${published.name}` : "未发布"}</strong>
+        </div>
+      </div>
+
+      {loading ? (
+        <LoadingBlock label="正在载入规则集版本" />
+      ) : (
+        <div className="rule-version-layout">
+          <section className="rule-version-list">
+            <header>
+              <div><span className="eyebrow">VERSION HISTORY</span><h2>版本历史</h2></div>
+              <span>{versions.length}</span>
+            </header>
+            {versions.map((version) => (
+              <button
+                type="button"
+                key={version.id}
+                className={`rule-version-row ${selectedVersion?.id === version.id ? "selected" : ""}`}
+                onClick={() => openVersion(version)}
+              >
+                <span className={`version-seal status-${version.status.toLowerCase()}`}>v{version.version_no}</span>
+                <span>
+                  <strong>{version.name}</strong>
+                  <small>{version.rule_count} 条规则 · {version.status === "PUBLISHED" ? "生产中" : version.status === "ARCHIVED" ? "已归档" : "可编辑草稿"}</small>
+                </span>
+                <span className={`version-status status-${version.status.toLowerCase()}`}>{version.status}</span>
+                <ChevronRight size={15} />
+              </button>
+            ))}
+          </section>
+          <section className="rule-version-detail">
+            {!selectedVersion ? (
+              <EmptyState
+                icon={TestTube2}
+                title="选择一个规则集版本"
+                description="查看版本内容、执行历史合同模拟，或创建新的发布候选。"
+              />
+            ) : (
+              <>
+                <header className="rule-detail-head">
+                  <div>
+                    <span className="eyebrow">{selectedVersion.status} · v{selectedVersion.version_no}</span>
+                    <h2>{selectedVersion.name}</h2>
+                    <p>{selectedVersion.notes || "未填写版本说明"}</p>
+                  </div>
+                  <span className={`version-status status-${selectedVersion.status.toLowerCase()}`}>{selectedVersion.status}</span>
+                </header>
+                {["DRAFT", "TESTING"].includes(selectedVersion.status) ? (
+                  <>
+                    <div className="rule-json-editor">
+                      <div>
+                        <span>规则快照 JSON</span>
+                        <button type="button" onClick={() => setRulesText(JSON.stringify(selectedVersion.rules || [], null, 2))}>
+                          载入可编辑内容
+                        </button>
+                      </div>
+                      {rulesText ? (
+                        <textarea value={rulesText} onChange={(event) => setRulesText(event.target.value)} spellCheck={false} />
+                      ) : (
+                        <div className="rule-json-placeholder">
+                          <FileJson size={25} />
+                          <span>{selectedVersion.rule_count} 条规则已保存。载入后可调整级别、建议和检查器配置。</span>
+                          <button type="button" className="button button-secondary" onClick={() => setRulesText(JSON.stringify(selectedVersion.rules || [], null, 2))}>
+                            载入规则
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                    {error && <div className="form-error"><AlertTriangle size={16} />{error}</div>}
+                    <div className="rule-action-bar">
+                      {rulesText && (
+                        <button type="button" className="button button-secondary" onClick={saveDraft} disabled={Boolean(busy)}>
+                          {busy === "save" ? <LoaderCircle size={16} className="spin" /> : <Save size={16} />}
+                          保存草稿
+                        </button>
+                      )}
+                      <button type="button" className="button button-secondary" onClick={runSimulation} disabled={Boolean(busy)}>
+                        {busy === "simulate" ? <LoaderCircle size={16} className="spin" /> : <PlayCircle size={16} />}
+                        模拟历史合同
+                      </button>
+                      <button
+                        type="button"
+                        className="button button-primary"
+                        onClick={publishDraft}
+                        disabled={Boolean(busy) || !simulation}
+                        title={!simulation ? "发布前必须先运行历史合同模拟" : "发布该规则集版本"}
+                      >
+                        {busy === "publish" ? <LoaderCircle size={16} className="spin" /> : <ShieldCheck size={16} />}
+                        发布版本
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <div className="immutable-note">
+                    <ShieldCheck size={17} />
+                    <span>{selectedVersion.status === "PUBLISHED" ? "该版本正在生产使用，内容不可直接修改。" : "已归档版本保留为历史快照。"}</span>
+                  </div>
+                )}
+                {simulation && (
+                  <div className="simulation-result">
+                    <header><TestTube2 size={16} /><strong>历史合同模拟结果</strong><span>{simulation.summary.contracts_checked} 份</span></header>
+                    <div>
+                      <span><b>{simulation.summary.new_findings}</b> 新增命中</span>
+                      <span><b>{simulation.summary.resolved_findings}</b> 解除命中</span>
+                      <span><b>{simulation.summary.severity_changes}</b> 级别变化</span>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </section>
+        </div>
+      )}
+
+      <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="创建规则集草稿" eyebrow={`${TYPE_LABELS[type]} · DRAFT`}>
+        <form className="dialog-form" onSubmit={createDraft}>
+          <p className="dialog-description">草稿基于当前生产版本创建，不影响正在处理的合同。发布前必须运行历史合同模拟。</p>
+          <label className="form-field"><span>版本名称</span><input value={draftName} onChange={(event) => setDraftName(event.target.value)} placeholder="例如：2026 Q4 风险阈值调整" required /></label>
+          <label className="form-field"><span>变更说明</span><textarea rows={4} value={draftNotes} onChange={(event) => setDraftNotes(event.target.value)} placeholder="说明本次规则调整的依据和预期影响" /></label>
+          {error && <div className="form-error"><AlertTriangle size={16} />{error}</div>}
+          <div className="dialog-actions">
+            <button type="button" className="button button-ghost" onClick={() => setCreateOpen(false)}>取消</button>
+            <button type="submit" className="button button-primary" disabled={busy === "create"}>
+              {busy === "create" ? <LoaderCircle size={16} className="spin" /> : <Plus size={16} />} 创建草稿
+            </button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 }

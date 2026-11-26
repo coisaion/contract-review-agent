@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, JSON, String, Text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, JSON, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -17,11 +17,36 @@ class User(Base):
 
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
     name: Mapped[str] = mapped_column(String(80), nullable=False)
+    email: Mapped[str | None] = mapped_column(String(180), unique=True, index=True)
+    password_hash: Mapped[str | None] = mapped_column(String(255))
     role: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     title: Mapped[str] = mapped_column(String(80), nullable=False)
     initials: Mapped[str] = mapped_column(String(8), nullable=False)
     color: Mapped[str] = mapped_column(String(16), nullable=False, default="#2f6f68")
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+    sessions: Mapped[list["AuthSession"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
+
+
+class AuthSession(Base):
+    __tablename__ = "auth_sessions"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    user_agent: Mapped[str | None] = mapped_column(String(300))
+    ip_address: Mapped[str | None] = mapped_column(String(64))
+
+    user: Mapped[User] = relationship(back_populates="sessions")
 
 
 class Rule(Base):
@@ -45,6 +70,52 @@ class Rule(Base):
     )
 
 
+class RuleSet(Base):
+    __tablename__ = "rule_sets"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    contract_type: Mapped[str] = mapped_column(String(24), unique=True, nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    published_version_id: Mapped[str | None] = mapped_column(String(40))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+    versions: Mapped[list["RuleSetVersion"]] = relationship(
+        back_populates="rule_set",
+        cascade="all, delete-orphan",
+        order_by="RuleSetVersion.version_no",
+        foreign_keys="RuleSetVersion.rule_set_id",
+    )
+
+
+class RuleSetVersion(Base):
+    __tablename__ = "rule_set_versions"
+    __table_args__ = (
+        UniqueConstraint("rule_set_id", "version_no", name="uq_rule_set_version_no"),
+    )
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    rule_set_id: Mapped[str] = mapped_column(
+        ForeignKey("rule_sets.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    version_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    name: Mapped[str] = mapped_column(String(180), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    rules: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_by: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    rule_set: Mapped[RuleSet] = relationship(
+        back_populates="versions",
+        foreign_keys=[rule_set_id],
+    )
+    creator: Mapped[User] = relationship()
+
+
 class Contract(Base):
     __tablename__ = "contracts"
 
@@ -58,6 +129,13 @@ class Contract(Base):
     risk_level: Mapped[str] = mapped_column(String(16), nullable=False, default="CLEAR")
     owner_id: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
     legal_owner_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
+    assigned_legal_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
+    due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    current_approval_step_id: Mapped[str | None] = mapped_column(String(40))
+    approval_round: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    processing_status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="DRAFT", index=True
+    )
     latest_version_no: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     page_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
@@ -67,6 +145,7 @@ class Contract(Base):
 
     owner: Mapped[User] = relationship(foreign_keys=[owner_id])
     legal_owner: Mapped[User | None] = relationship(foreign_keys=[legal_owner_id])
+    assigned_legal: Mapped[User | None] = relationship(foreign_keys=[assigned_legal_id])
     versions: Mapped[list["ContractVersion"]] = relationship(
         back_populates="contract",
         cascade="all, delete-orphan",
@@ -81,10 +160,27 @@ class Contract(Base):
         back_populates="contract",
         order_by="AuditEvent.created_at.desc()",
     )
+    approval_steps: Mapped[list["ApprovalStep"]] = relationship(
+        back_populates="contract",
+        cascade="all, delete-orphan",
+        order_by="ApprovalStep.round_no, ApprovalStep.step_no",
+    )
+    notifications: Mapped[list["Notification"]] = relationship(
+        back_populates="contract",
+        order_by="Notification.created_at.desc()",
+    )
+    processing_jobs: Mapped[list["ProcessingJob"]] = relationship(
+        back_populates="contract",
+        cascade="all, delete-orphan",
+        order_by="ProcessingJob.created_at.desc()",
+    )
 
 
 class ContractVersion(Base):
     __tablename__ = "contract_versions"
+    __table_args__ = (
+        UniqueConstraint("contract_id", "version_no", name="uq_contract_version_no"),
+    )
 
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
     contract_id: Mapped[str] = mapped_column(
@@ -103,6 +199,10 @@ class ContractVersion(Base):
     clauses: Mapped[list] = mapped_column(JSON, nullable=False)
     extracted_fields: Mapped[list] = mapped_column(JSON, nullable=False)
     rule_results: Mapped[list] = mapped_column(JSON, nullable=False)
+    rule_set_version_id: Mapped[str | None] = mapped_column(String(40), index=True)
+    ocr_confidence: Mapped[float | None] = mapped_column(Float)
+    ocr_page_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    parse_warnings: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     risk_score: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_by: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
@@ -134,6 +234,10 @@ class RiskFinding(Base):
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="OPEN")
     status_note: Mapped[str | None] = mapped_column(Text)
     updated_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
+    evidence_hash: Mapped[str | None] = mapped_column(String(64), index=True)
+    inherited_from_risk_id: Mapped[str | None] = mapped_column(String(40))
+    inherited_from_version_id: Mapped[str | None] = mapped_column(String(40))
+    inherited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now
@@ -153,6 +257,8 @@ class Approval(Base):
         ForeignKey("contract_versions.id", ondelete="CASCADE"), nullable=False
     )
     reviewer_id: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False)
+    step_id: Mapped[str | None] = mapped_column(String(40), index=True)
+    round_no: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     decision: Mapped[str] = mapped_column(String(24), nullable=False)
     comment: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
@@ -178,6 +284,105 @@ class AuditEvent(Base):
 
     contract: Mapped[Contract | None] = relationship(back_populates="audit_events")
     actor: Mapped[User] = relationship()
+
+
+class ApprovalStep(Base):
+    __tablename__ = "approval_steps"
+    __table_args__ = (
+        UniqueConstraint(
+            "contract_id",
+            "round_no",
+            "step_no",
+            name="uq_approval_step_round_no",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    contract_id: Mapped[str] = mapped_column(
+        ForeignKey("contracts.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    version_id: Mapped[str] = mapped_column(
+        ForeignKey("contract_versions.id", ondelete="CASCADE"), nullable=False
+    )
+    round_no: Mapped[int] = mapped_column(Integer, nullable=False, default=1, index=True)
+    step_no: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    role_required: Mapped[str] = mapped_column(String(32), nullable=False)
+    assignee_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="PENDING", index=True)
+    due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    decision: Mapped[str | None] = mapped_column(String(24))
+    comment: Mapped[str | None] = mapped_column(Text)
+    reminded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+    contract: Mapped[Contract] = relationship(back_populates="approval_steps")
+    assignee: Mapped[User | None] = relationship()
+
+
+class Notification(Base):
+    __tablename__ = "notifications"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
+    contract_id: Mapped[str | None] = mapped_column(
+        ForeignKey("contracts.id", ondelete="CASCADE"), index=True
+    )
+    type: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+    title: Mapped[str] = mapped_column(String(160), nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    dedupe_key: Mapped[str | None] = mapped_column(String(180), unique=True)
+    read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, index=True
+    )
+
+    user: Mapped[User] = relationship()
+    contract: Mapped[Contract | None] = relationship(back_populates="notifications")
+
+
+class ProcessingJob(Base):
+    __tablename__ = "processing_jobs"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    contract_id: Mapped[str] = mapped_column(
+        ForeignKey("contracts.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    version_id: Mapped[str] = mapped_column(
+        ForeignKey("contract_versions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    kind: Mapped[str] = mapped_column(String(40), nullable=False, default="FULL_REVIEW")
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="QUEUED", index=True)
+    progress: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    error: Mapped[str | None] = mapped_column(Text)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    created_by: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    contract: Mapped[Contract] = relationship(back_populates="processing_jobs")
+    version: Mapped[ContractVersion] = relationship()
+
+
+class RuleSimulationRun(Base):
+    __tablename__ = "rule_simulation_runs"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    rule_set_version_id: Mapped[str] = mapped_column(
+        ForeignKey("rule_set_versions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    contract_type: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="COMPLETED")
+    summary: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    results: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    created_by: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+    rule_set_version: Mapped[RuleSetVersion] = relationship()
+    creator: Mapped[User] = relationship()
 
 
 class EvaluationRun(Base):
