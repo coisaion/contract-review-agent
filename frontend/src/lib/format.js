@@ -95,13 +95,3 @@ export function formatAmount(amount, currency) {
     return `${currency || "CNY"} ${Number(amount).toLocaleString("zh-CN")}`;
   }
 }
-
-export function fileSize(bytes) {
-  if (!bytes) return "0 KB";
-  if (bytes < 1024 * 1024) return `${Math.ceil(bytes / 1024)} KB`;
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-}
-
-export function initials(name) {
-  return (name || "?").slice(0, 1);
-}

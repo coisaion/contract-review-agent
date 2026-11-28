@@ -11,12 +11,24 @@ import {
   XCircle,
 } from "lucide-react";
 import { DECISION_LABELS, RISK_STATUS_LABELS } from "../lib/format";
-import { Modal } from "./UI";
+import { Modal, SelectMenu } from "./UI";
 
-const MAX_UPLOAD_MB = 20;
-const MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024;
+const DEFAULT_MAX_UPLOAD_MB = 20;
+const CONTRACT_TYPE_OPTIONS = [
+  { value: "auto", label: "自动识别", hint: "根据合同内容判断类型" },
+  { value: "NDA", label: "保密协议 NDA", hint: "保密义务与信息使用范围" },
+  { value: "PROCUREMENT", label: "采购合同", hint: "采购、交付与付款条款" },
+  { value: "SERVICE", label: "服务合同", hint: "服务范围、验收与责任" },
+];
 
-export function UploadDialog({ open, onClose, onSubmit, mode = "create", contract }) {
+export function UploadDialog({
+  open,
+  onClose,
+  onSubmit,
+  mode = "create",
+  contract,
+  maxUploadMb = DEFAULT_MAX_UPLOAD_MB,
+}) {
   const [title, setTitle] = useState("");
   const [contractType, setContractType] = useState("auto");
   const [file, setFile] = useState(null);
@@ -24,6 +36,7 @@ export function UploadDialog({ open, onClose, onSubmit, mode = "create", contrac
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const inputRef = useRef(null);
+  const maxUploadBytes = maxUploadMb * 1024 * 1024;
 
   useEffect(() => {
     if (!open) return;
@@ -38,11 +51,15 @@ export function UploadDialog({ open, onClose, onSubmit, mode = "create", contrac
     if (!candidate) return;
     const valid = /\.(pdf|docx)$/i.test(candidate.name);
     if (!valid) {
+      setFile(null);
+      if (inputRef.current) inputRef.current.value = "";
       setError("仅支持 PDF 与 DOCX 文件。");
       return;
     }
-    if (candidate.size > MAX_UPLOAD_BYTES) {
-      setError(`文件大小不能超过 ${MAX_UPLOAD_MB} MB。`);
+    if (candidate.size > maxUploadBytes) {
+      setFile(null);
+      if (inputRef.current) inputRef.current.value = "";
+      setError(`文件大小不能超过 ${maxUploadMb} MB。`);
       return;
     }
     setFile(candidate);
@@ -55,8 +72,8 @@ export function UploadDialog({ open, onClose, onSubmit, mode = "create", contrac
       setError("请选择需要上传的合同文件。");
       return;
     }
-    if (file.size > MAX_UPLOAD_BYTES) {
-      setError(`文件大小不能超过 ${MAX_UPLOAD_MB} MB。`);
+    if (file.size > maxUploadBytes) {
+      setError(`文件大小不能超过 ${maxUploadMb} MB。`);
       return;
     }
     setBusy(true);
@@ -95,12 +112,12 @@ export function UploadDialog({ open, onClose, onSubmit, mode = "create", contrac
 
         <label className="form-field">
           <span>合同类型</span>
-          <select value={contractType} onChange={(event) => setContractType(event.target.value)}>
-            <option value="auto">自动识别</option>
-            <option value="NDA">保密协议 NDA</option>
-            <option value="PROCUREMENT">采购合同</option>
-            <option value="SERVICE">服务合同</option>
-          </select>
+          <SelectMenu
+            value={contractType}
+            onChange={setContractType}
+            options={CONTRACT_TYPE_OPTIONS}
+            ariaLabel="合同类型"
+          />
         </label>
 
         <button
@@ -131,7 +148,7 @@ export function UploadDialog({ open, onClose, onSubmit, mode = "create", contrac
               <span className="drop-icon"><UploadCloud size={25} /></span>
               <span>
                 <strong>拖入合同，或点击选择文件</strong>
-                <small>支持文字型 PDF 与 DOCX，单文件不超过 {MAX_UPLOAD_MB} MB</small>
+                <small>支持文字型 PDF 与 DOCX，单文件不超过 {maxUploadMb} MB</small>
               </span>
             </>
           )}

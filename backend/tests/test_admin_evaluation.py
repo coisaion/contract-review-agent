@@ -68,16 +68,63 @@ def test_rule_set_draft_simulation_and_publish(client):
     assert published.json()["status"] == "PUBLISHED"
 
 
-def test_offline_evaluation_60_cases(client):
+def test_offline_evaluation_uses_published_rule_sets(demo_client):
+    login(demo_client, "admin")
+    rule_sets = demo_client.get("/api/rule-sets").json()
+    nda_set = next(item for item in rule_sets if item["contract_type"] == "NDA")
+    draft = demo_client.post(
+        "/api/rule-sets/NDA/drafts",
+        json={
+            "base_version_id": nda_set["published_version_id"],
+            "name": "评测口径单规则",
+            "notes": "",
+        },
+    )
+    assert draft.status_code == 201, draft.text
+    version_id = draft.json()["id"]
+    one_rule = next(item for item in draft.json()["rules"] if item["code"] == "NDA-TERM")
+    assert demo_client.patch(
+        f"/api/rule-sets/versions/{version_id}",
+        json={"rules": [one_rule]},
+    ).status_code == 200
+    assert demo_client.post(
+        f"/api/rule-sets/versions/{version_id}/simulate",
+        json={"contract_ids": []},
+    ).status_code == 200
+    assert demo_client.post(
+        f"/api/rule-sets/versions/{version_id}/publish",
+        json={"notes": ""},
+    ).status_code == 200
+
+    evaluation = demo_client.post(
+        "/api/evaluations/run",
+        json={"dataset": "baseline.json"},
+    )
+    assert evaluation.status_code == 201, evaluation.text
+    payload = evaluation.json()
+    assert payload["status"] == "FAIL"
+    assert payload["metrics"]["rule_set_versions"]["NDA"]["id"] == version_id
+    nda_results = [
+        item
+        for item in payload["results"]
+        if item["contract_type_actual"] == "NDA"
+    ]
+    assert nda_results
+    assert {
+        code for item in nda_results for code in item["actual_risk_codes"]
+    } <= {"NDA-TERM"}
+
+
+def test_offline_evaluation_200_cases(client):
     login(client, "admin")
     response = client.post(
         "/api/evaluations/run",
-        json={"dataset": "pilot-redacted-60.json"},
+        json={"dataset": "pilot-redacted-200.json"},
     )
     assert response.status_code == 201, response.text
     payload = response.json()
     assert payload["status"] == "PASS"
-    assert payload["metrics"]["case_count"] == 60
+    assert payload["metrics"]["case_count"] == 201
     assert payload["metrics"]["field_accuracy"] >= 0.9
     assert payload["metrics"]["finding_f1"] >= 0.9
 
@@ -124,15 +171,8 @@ def test_invalid_rule_snapshot_and_empty_simulation_are_rejected(client):
     assert publish.status_code == 409
 
 
-def test_null_rule_updates_are_rejected(client):
+def test_null_rule_set_updates_are_rejected(client):
     login(client, "admin")
-    rules = client.get("/api/rules").json()
-    rule = rules[0]
-    response = client.patch(
-        f"/api/admin/rules/{rule['id']}",
-        json={"name": None},
-    )
-    assert response.status_code == 422
     rule_sets = client.get("/api/rule-sets").json()
     nda_set = next(item for item in rule_sets if item["contract_type"] == "NDA")
     draft = client.post(

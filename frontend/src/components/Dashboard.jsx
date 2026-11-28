@@ -3,6 +3,8 @@ import {
   ArrowUpRight,
   CheckCircle2,
   Clock3,
+  ChevronLeft,
+  ChevronRight,
   FilePlus2,
   FileSearch,
   Search,
@@ -17,8 +19,14 @@ import {
   StatusBadge,
   TypeBadge,
 } from "./UI";
-import { useMemo, useState } from "react";
-import { isProcessingFailed, isProcessing, queueContracts } from "../lib/tasks";
+import { useEffect, useMemo, useState } from "react";
+import {
+  ROLE_ADMIN,
+  ROLE_LEGAL,
+  ROLE_SUBMITTER,
+  queueStatusForRole,
+} from "../lib/roles";
+import { isProcessingFailed, isProcessing } from "../lib/tasks";
 
 const FILTERS = [
   { id: "all", label: "全部" },
@@ -30,55 +38,93 @@ const FILTERS = [
 
 export default function Dashboard({
   contracts,
+  summary,
+  queryState,
+  pagination,
   loading,
   queueMode,
   currentUser,
   onOpen,
   onUpload,
+  onQueryChange,
+  onPageChange,
 }) {
-  const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState("all");
-  const scopedQueue = useMemo(
-    () => queueContracts(contracts, currentUser),
-    [contracts, currentUser],
-  );
+  const [searchTerm, setSearchTerm] = useState(queryState?.q || "");
+  const queueStatus = queueStatusForRole(currentUser.role);
+  const filter = queryState?.risk_level === "HIGH"
+    ? "HIGH"
+    : queueMode
+      ? "all"
+      : queryState?.status || "all";
 
-  const visible = useMemo(() => {
-    let items = queueMode ? scopedQueue : contracts;
-    if (filter === "HIGH") {
-      items = items.filter((item) => item.risk_level === "HIGH");
-    } else if (filter !== "all") {
-      items = items.filter((item) => item.status === filter);
+  useEffect(() => {
+    setSearchTerm(queryState?.q || "");
+  }, [queryState?.q]);
+
+  useEffect(() => {
+    if (searchTerm === (queryState?.q || "")) return undefined;
+    const timer = window.setTimeout(() => {
+      onQueryChange({ q: searchTerm, page: 1 });
+    }, 360);
+    return () => window.clearTimeout(timer);
+  }, [onQueryChange, queryState?.q, searchTerm]);
+
+  function changeFilter(nextFilter) {
+    if (nextFilter === "HIGH") {
+      onQueryChange({
+        risk_level: "HIGH",
+        status: queueMode ? queueStatus : "",
+        page: 1,
+      });
+      return;
     }
-    const term = query.trim().toLowerCase();
-    if (term) {
-      items = items.filter((item) =>
-        [item.title, item.counterparty, item.owner?.name]
-          .filter(Boolean)
-          .some((value) => value.toLowerCase().includes(term)),
-      );
-    }
-    return items;
-  }, [contracts, filter, query, queueMode, scopedQueue]);
+    onQueryChange({
+      risk_level: "",
+      status: queueMode
+        ? queueStatus
+        : nextFilter === "all"
+          ? ""
+          : nextFilter,
+      page: 1,
+    });
+  }
 
   const stats = useMemo(() => {
-    const source = queueMode ? scopedQueue : contracts;
-    const pending = source.filter((item) => item.status === "PENDING_REVIEW").length;
-    const highRisk = source.filter((item) => item.risk_level === "HIGH").length;
-    const approved = source.filter((item) => item.status === "APPROVED").length;
+    const statusCounts = summary?.status_counts || {};
+    const riskCounts = summary?.risk_counts || {};
     return [
-      { label: queueMode ? "队列合同" : "合同总数", value: source.length, suffix: "份", icon: FileSearch },
       {
-        label: queueMode && currentUser.role === "submitter" ? "待修订" : "待审阅",
-        value: queueMode && currentUser.role === "submitter" ? source.length : pending,
+        label: queueMode ? "队列合同" : "合同总数",
+        value: queueMode
+          ? summary?.queue_count || 0
+          : summary?.total || 0,
+        suffix: "份",
+        icon: FileSearch,
+      },
+      {
+        label: queueMode && currentUser.role === ROLE_SUBMITTER ? "待修订" : "待审阅",
+        value: queueMode
+          ? summary?.queue_count || 0
+          : statusCounts.PENDING_REVIEW || 0,
         suffix: "份",
         icon: Clock3,
-        emphasis: source.length > 0,
+        emphasis: (summary?.queue_count || 0) > 0,
       },
-      { label: "高风险", value: highRisk, suffix: "份", icon: AlertTriangle, danger: highRisk > 0 },
-      { label: "已批准", value: approved, suffix: "份", icon: CheckCircle2 },
+      {
+        label: "高风险",
+        value: riskCounts.HIGH || 0,
+        suffix: "份",
+        icon: AlertTriangle,
+        danger: (riskCounts.HIGH || 0) > 0,
+      },
+      {
+        label: "已批准",
+        value: statusCounts.APPROVED || 0,
+        suffix: "份",
+        icon: CheckCircle2,
+      },
     ];
-  }, [contracts, currentUser.role, queueMode, scopedQueue]);
+  }, [currentUser.role, queueMode, summary]);
 
   return (
     <div className="dashboard page-enter">
@@ -88,13 +134,13 @@ export default function Dashboard({
           <h1>{queueMode ? "审阅队列" : "合同审阅台"}</h1>
           <p>
             {queueMode
-              ? currentUser.role === "submitter"
+              ? currentUser.role === ROLE_SUBMITTER
                 ? "需要修订后重新提交的合同。"
                 : "等待人工审批和风险处置的合同。"
               : "集中查看合同风险、审批状态与版本记录。"}
           </p>
         </div>
-        {["submitter", "admin"].includes(currentUser.role) && (
+        {[ROLE_SUBMITTER, ROLE_ADMIN].includes(currentUser.role) && (
           <button type="button" className="button button-primary" onClick={onUpload}>
             <FilePlus2 size={18} />
             上传合同
@@ -124,7 +170,7 @@ export default function Dashboard({
         <div className="section-toolbar">
           <div className="filter-row" role="tablist" aria-label="合同筛选">
             {FILTERS.filter((item) => {
-              if (queueMode && item.id === "PENDING_REVIEW" && currentUser.role === "submitter") return false;
+              if (queueMode) return ["all", "HIGH"].includes(item.id);
               return true;
             }).map((item) => (
               <button
@@ -133,7 +179,7 @@ export default function Dashboard({
                 role="tab"
                 aria-selected={filter === item.id}
                 className={filter === item.id ? "active" : ""}
-                onClick={() => setFilter(item.id)}
+                onClick={() => changeFilter(item.id)}
               >
                 {item.label}
               </button>
@@ -143,9 +189,9 @@ export default function Dashboard({
             <Search size={16} />
             <input
               type="search"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              placeholder="搜索合同、相对方或提交人"
+              value={searchTerm}
+              onChange={(event) => setSearchTerm(event.target.value)}
+              placeholder="搜索标题、相对方或合同全文"
               aria-label="搜索合同"
             />
             <SlidersHorizontal size={15} />
@@ -154,13 +200,13 @@ export default function Dashboard({
 
         {loading ? (
           <LoadingBlock label="正在载入合同组合" />
-        ) : visible.length === 0 ? (
+        ) : contracts.length === 0 ? (
           <EmptyState
             icon={FileSearch}
             title={queueMode ? "当前队列为空" : "没有匹配的合同"}
             description={queueMode ? "新的待办合同会出现在这里。" : "调整筛选条件，或上传一份新合同。"}
             action={
-              !queueMode && currentUser.role !== "legal" ? (
+              !queueMode && currentUser.role !== ROLE_LEGAL ? (
                 <button type="button" className="button button-secondary" onClick={onUpload}>
                   上传第一份合同
                 </button>
@@ -178,7 +224,7 @@ export default function Dashboard({
               <span>最近更新</span>
               <span aria-hidden="true" />
             </div>
-            {visible.map((contract, index) => (
+            {contracts.map((contract, index) => (
               <button
                 type="button"
                 className={`contract-row ${isProcessing(contract) ? "processing-active" : ""} ${isProcessingFailed(contract) ? "processing-failed" : ""}`}
@@ -222,7 +268,33 @@ export default function Dashboard({
       </section>
 
       <footer className="dashboard-footer">
-        <span>最近载入 {formatDate(new Date().toISOString(), true)}</span>
+        <span>
+          最近载入 {formatDate(new Date().toISOString(), true)}
+          {pagination?.total ? ` · 共 ${pagination.total} 份` : ""}
+        </span>
+        <div className="pagination-control">
+          <button
+            type="button"
+            className="icon-button"
+            disabled={!pagination || pagination.page <= 1}
+            onClick={() => onPageChange(pagination.page - 1)}
+            aria-label="上一页"
+          >
+            <ChevronLeft size={15} />
+          </button>
+          <span>
+            {pagination?.pages ? `${pagination.page} / ${pagination.pages}` : "0 / 0"}
+          </span>
+          <button
+            type="button"
+            className="icon-button"
+            disabled={!pagination || pagination.page >= pagination.pages}
+            onClick={() => onPageChange(pagination.page + 1)}
+            aria-label="下一页"
+          >
+            <ChevronRight size={15} />
+          </button>
+        </div>
         <span><TypeBadge type="NDA" /> <TypeBadge type="PROCUREMENT" /> <TypeBadge type="SERVICE" /></span>
       </footer>
     </div>

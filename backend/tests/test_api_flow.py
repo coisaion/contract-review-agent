@@ -1,19 +1,31 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 import time
 
 import fitz
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
 import app.application.contract_service as contract_service_module
+import app.api.contracts as contracts_api_module
 import app.parsers.document_parser as document_parser_module
+import app.tasks.runner as task_runner_module
 from app.config import Settings
 from app.main import create_app
-from app.models import Contract, ProcessingJob
-from app.parsers.ocr import OcrResult, OcrTimeoutError, ocr_image_bytes_hard_timeout
+from app.auth.passwords import hash_password
+from app.models import Contract, ContractVersion, ProcessingJob, RiskFinding, User
+from app.parsers.ocr import (
+    OcrError,
+    OcrResult,
+    OcrTimeoutError,
+    configure_ocr_concurrency,
+    ocr_pdf_pages,
+)
+from app.tasks.runner import TaskEnqueueError, requeue_stale_processing_jobs
 from tests.conftest import login, make_docx
 
 
@@ -70,6 +82,13 @@ def upload(client, text=NDA_TEXT, contract_type="NDA", title="测试保密协议
 
 
 def test_auth_required_login_me_and_logout(client):
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    assert health.json()["checks"] == {
+        "database": "ok",
+        "redis": "not_required",
+        "worker": "not_required",
+    }
     assert client.get("/api/contracts").status_code == 401
     login_response = client.post(
         "/api/auth/login",
@@ -78,6 +97,7 @@ def test_auth_required_login_me_and_logout(client):
     assert "httponly" in login_response.headers["set-cookie"].lower()
     user = login_response.json()["user"]
     assert user["email"] == "submitter@example.local"
+    client.headers["X-CSRF-Token"] = client.cookies.get("contract_review_csrf")
     me = client.get("/api/auth/me")
     assert me.status_code == 200
     assert me.json()["user"]["role"] == "submitter"
@@ -215,6 +235,66 @@ def test_submit_rejects_missing_wrong_role_or_inactive_legal(client):
     assert response.status_code == 422
 
 
+def test_risk_update_requires_contract_scope_and_legal_role(client):
+    with client.app.state.session_factory() as db:
+        db.add(
+            User(
+                id="user-legal-2",
+                name="李法务",
+                email="legal2@example.local",
+                password_hash=hash_password("Demo123!"),
+                role="legal",
+                title="法务审批人",
+                initials="李",
+                color="#49627d",
+                is_active=True,
+            )
+        )
+        db.commit()
+
+    login(client, "submitter")
+    contract = upload(client, title="风险权限测试")
+    submitted = client.post(
+        f"/api/contracts/{contract['id']}/submit",
+        json={"comment": "请法务审阅"},
+    )
+    assert submitted.status_code == 200, submitted.text
+    with client.app.state.session_factory() as db:
+        risk = db.scalar(
+            select(RiskFinding)
+            .join(ContractVersion)
+            .where(ContractVersion.contract_id == contract["id"])
+        )
+        risk_id = risk.id
+
+    second_legal = client.post(
+        "/api/auth/login",
+        json={"email": "legal2@example.local", "password": "Demo123!"},
+    )
+    assert second_legal.status_code == 200
+    client.headers["X-CSRF-Token"] = second_legal.json()["csrf_token"]
+    assert client.get(f"/api/contracts/{contract['id']}").status_code == 403
+    forbidden_legal = client.patch(
+        f"/api/contracts/{contract['id']}/risks/{risk_id}",
+        json={"status": "ACCEPTED", "note": "未授权修改"},
+    )
+    assert forbidden_legal.status_code == 403
+
+    login(client, "finance")
+    forbidden_finance = client.patch(
+        f"/api/contracts/{contract['id']}/risks/{risk_id}",
+        json={"status": "ACCEPTED", "note": "财务不应修改风险"},
+    )
+    assert forbidden_finance.status_code == 403
+
+    login(client, "legal")
+    allowed = client.patch(
+        f"/api/contracts/{contract['id']}/risks/{risk_id}",
+        json={"status": "ACCEPTED", "note": "已确认风险可接受"},
+    )
+    assert allowed.status_code == 200, allowed.text
+
+
 def test_risk_status_is_inherited_across_versions(client):
     login(client, "submitter")
     contract = upload(client)
@@ -223,6 +303,15 @@ def test_risk_status_is_inherited_across_versions(client):
         for item in contract["current_version"]["risks"]
         if item["rule_code"] == "NDA-TERM"
     )
+    login(client, "legal_lead")
+    legal_user = next(
+        item for item in client.get("/api/users").json() if item["role"] == "legal"
+    )
+    assigned = client.patch(
+        f"/api/contracts/{contract['id']}/assignment",
+        json={"assigned_legal_id": legal_user["id"], "due_at": None},
+    )
+    assert assigned.status_code == 200, assigned.text
     login(client, "legal")
     updated = client.patch(
         f"/api/contracts/{contract['id']}/risks/{risk['id']}",
@@ -499,6 +588,66 @@ def test_failed_task_can_only_be_claimed_once_for_retry(client):
     assert second.status_code == 409
 
 
+def test_stale_queued_task_is_reclaimed_once(client, monkeypatch):
+    login(client, "submitter")
+    contract = upload(client)
+    job_id = contract["processing_jobs"][0]["id"]
+    with client.app.state.session_factory() as db:
+        job = db.get(ProcessingJob, job_id)
+        current_contract = db.get(Contract, contract["id"])
+        job.status = "QUEUED"
+        job.started_at = datetime.now(timezone.utc) - timedelta(minutes=20)
+        job.completed_at = None
+        current_contract.processing_status = "QUEUED"
+        db.commit()
+
+    enqueued: list[str] = []
+    monkeypatch.setattr(
+        task_runner_module,
+        "enqueue_processing_job",
+        lambda claimed_id, _settings: enqueued.append(claimed_id) or "test",
+    )
+    settings = client.app.state.settings.model_copy(
+        update={
+            "task_requeue_enabled": True,
+            "task_requeue_after_seconds": 600,
+            "task_requeue_interval_seconds": 60,
+        }
+    )
+    assert requeue_stale_processing_jobs(settings) == 1
+    assert requeue_stale_processing_jobs(settings) == 0
+    assert enqueued == [job_id]
+    with client.app.state.session_factory() as db:
+        assert db.get(ProcessingJob, job_id).status == "QUEUED"
+        assert db.get(Contract, contract["id"]).processing_status == "QUEUED"
+
+
+def test_enqueue_failure_marks_created_job_failed(client, monkeypatch):
+    def fail_enqueue(_job_id, _settings):
+        raise TaskEnqueueError("redis unavailable")
+
+    monkeypatch.setattr(contracts_api_module, "enqueue_processing_job", fail_enqueue)
+    login(client, "submitter")
+    response = client.post(
+        "/api/contracts",
+        data={"title": "入队失败测试", "contract_type_hint": "NDA"},
+        files={
+            "file": (
+                "nda.docx",
+                make_docx(NDA_TEXT),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert response.status_code == 503
+    with client.app.state.session_factory() as db:
+        job = db.scalar(select(ProcessingJob))
+        contract = db.scalar(select(Contract))
+        assert job.status == "FAILED"
+        assert "redis unavailable" in job.error
+        assert contract.processing_status == "FAILED"
+
+
 def test_pdf_page_limit_rejects_before_analysis(tmp_path):
     settings = Settings(
         seed_demo=False,
@@ -533,14 +682,14 @@ def test_pdf_page_limit_rejects_before_analysis(tmp_path):
 def test_ocr_page_limit_is_enforced(tmp_path, monkeypatch):
     ocr_calls = []
 
-    def empty_ocr(_bytes, timeout_seconds):
+    def unexpected_ocr(*args, **kwargs):
         ocr_calls.append(1)
-        return OcrResult(text="", confidence=0.0, line_count=0)
+        raise AssertionError("OCR worker must not start when page limit is exceeded")
 
     monkeypatch.setattr(
         document_parser_module,
-        "ocr_image_bytes_hard_timeout",
-        empty_ocr,
+        "ocr_pdf_pages",
+        unexpected_ocr,
     )
     settings = Settings(
         seed_demo=False,
@@ -564,19 +713,100 @@ def test_ocr_page_limit_is_enforced(tmp_path, monkeypatch):
         )
         assert response.status_code == 422
         assert "OCR 的页数超过" in response.json()["detail"]
-        assert len(ocr_calls) == 1
+        assert len(ocr_calls) == 0
 
 
-def test_single_ocr_call_is_hard_terminated_at_deadline():
+def test_ocr_pdf_batch_worker_is_hard_terminated_at_deadline(tmp_path):
+    pdf_path = tmp_path / "blocking.pdf"
+    document = fitz.open()
+    document.new_page()
+    document.save(pdf_path)
+    document.close()
     started = time.monotonic()
     with pytest.raises(OcrTimeoutError):
-        ocr_image_bytes_hard_timeout(
-            b"test-image",
+        ocr_pdf_pages(
+            pdf_path,
+            [1],
+            tmp_path / "ocr-output.json",
             0.15,
             test_delay_seconds=1.0,
         )
     elapsed = time.monotonic() - started
     assert elapsed < 0.8
+
+
+def test_one_ocr_worker_handles_all_pages_in_a_document(tmp_path, monkeypatch):
+    document = fitz.open()
+    for _ in range(5):
+        document.new_page()
+    pdf_path = tmp_path / "five-pages.pdf"
+    document.save(pdf_path)
+    document.close()
+    calls = []
+
+    def fake_batch(path, page_numbers, output_path, timeout_seconds, **kwargs):
+        calls.append(list(page_numbers))
+        return {
+            page_no: OcrResult(
+                text="NDA AGREEMENT\nThis confidential agreement is governed by law.",
+                confidence=0.9,
+                line_count=2,
+            )
+            for page_no in page_numbers
+        }
+
+    monkeypatch.setattr(document_parser_module, "ocr_pdf_pages", fake_batch)
+    pages, full_text, confidence, ocr_page_count, warnings = (
+        document_parser_module._extract_pdf(
+            pdf_path,
+            max_pages=10,
+            max_ocr_pages=10,
+            ocr_timeout_seconds=5,
+            deadline=time.monotonic() + 10,
+            document_id="doc-test",
+        )
+    )
+    assert calls == [[1, 2, 3, 4, 5]]
+    assert ocr_page_count == 5
+    assert confidence == 0.9
+    assert not warnings
+    assert all(page["ocr_applied"] for page in pages)
+
+
+def test_ocr_worker_crash_releases_concurrency_slot(tmp_path):
+    invalid_pdf = tmp_path / "invalid.pdf"
+    invalid_pdf.write_bytes(b"not-a-pdf")
+    for index in range(2):
+        with pytest.raises(OcrError) as exc_info:
+            ocr_pdf_pages(
+                invalid_pdf,
+                [1],
+                tmp_path / f"failed-{index}.json",
+                1.0,
+            )
+        assert not isinstance(exc_info.value, OcrTimeoutError)
+
+
+def test_ocr_worker_concurrency_limit_serializes_documents(tmp_path):
+    configure_ocr_concurrency(1)
+    invalid_pdf = tmp_path / "invalid.pdf"
+    invalid_pdf.write_bytes(b"not-a-pdf")
+
+    def run(index):
+        with pytest.raises(OcrError):
+            ocr_pdf_pages(
+                invalid_pdf,
+                [1],
+                tmp_path / f"queued-{index}.json",
+                3.0,
+                test_delay_seconds=0.3,
+            )
+
+    started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        list(executor.map(run, [1, 2]))
+    elapsed = time.monotonic() - started
+    assert 0.55 <= elapsed < 2.5
 
 
 def test_docx_uncompressed_size_limit(tmp_path):

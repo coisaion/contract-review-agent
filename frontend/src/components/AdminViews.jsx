@@ -1,14 +1,11 @@
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import {
   Activity,
   AlertTriangle,
   ArrowDownRight,
   CheckCircle2,
-  ChevronDown,
   ChevronRight,
-  CircleOff,
   FileJson,
-  Filter,
   History,
   LoaderCircle,
   PlayCircle,
@@ -16,250 +13,18 @@ import {
   Plus,
   Save,
   Search,
-  Settings2,
   ShieldCheck,
   TestTube2,
 } from "lucide-react";
 import {
   ACTION_LABELS,
-  RISK_LABELS,
   TYPE_LABELS,
   formatDate,
   formatRelative,
 } from "../lib/format";
-import { Avatar, EmptyState, LoadingBlock, Modal, SeverityBadge, TypeBadge } from "./UI";
+import { Avatar, EmptyState, LoadingBlock, Modal, SelectMenu, TypeBadge } from "./UI";
 
 const TYPE_ORDER = ["NDA", "PROCUREMENT", "SERVICE"];
-const SEVERITY_ORDER = { HIGH: 0, MEDIUM: 1, LOW: 2 };
-
-export function RulesPanel({ rules, loading, onRuleUpdate }) {
-  const [type, setType] = useState("NDA");
-  const [query, setQuery] = useState("");
-  const [editing, setEditing] = useState(null);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
-
-  const visibleRules = useMemo(() => {
-    return rules
-      .filter((rule) => rule.contract_type === type)
-      .filter((rule) => {
-        const term = query.trim().toLowerCase();
-        if (!term) return true;
-        return [rule.name, rule.code, rule.category].some((item) => item.toLowerCase().includes(term));
-      })
-      .sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0));
-  }, [query, rules, type]);
-
-  async function saveRule(event) {
-    event.preventDefault();
-    setSaving(true);
-    setError("");
-    try {
-      let config;
-      try {
-        config = JSON.parse(editing.configText);
-      } catch {
-        throw new Error("规则配置必须是有效 JSON。");
-      }
-      await onRuleUpdate(editing.id, {
-        name: editing.name,
-        severity: editing.severity,
-        description: editing.description,
-        suggestion: editing.suggestion,
-        approver_role: editing.approver_role,
-        active: editing.active,
-        config,
-        sort_order: Number(editing.sort_order),
-      });
-      setEditing(null);
-    } catch (err) {
-      setError(err.message || "规则保存失败。");
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  function beginEdit(rule) {
-    setEditing({
-      ...rule,
-      configText: JSON.stringify(rule.config, null, 2),
-    });
-    setError("");
-  }
-
-  return (
-    <div className="admin-page page-enter">
-      <section className="page-command">
-        <div>
-          <span className="eyebrow">RULE GOVERNANCE</span>
-          <h1>规则配置</h1>
-          <p>规则变更即时影响后续审阅，已有版本继续保留当时的检查结果。</p>
-        </div>
-        <div className="rule-health">
-          <ShieldCheck size={18} />
-          <span><strong>{rules.filter((item) => item.active).length}</strong> 条启用</span>
-          <span><strong>{rules.filter((item) => !item.active).length}</strong> 条停用</span>
-        </div>
-      </section>
-
-      <div className="admin-toolbar">
-        <div className="segmented-control">
-          {TYPE_ORDER.map((item) => (
-            <button
-              type="button"
-              key={item}
-              className={type === item ? "active" : ""}
-              onClick={() => setType(item)}
-            >
-              {TYPE_LABELS[item]}
-              <span>{rules.filter((rule) => rule.contract_type === item).length}</span>
-            </button>
-          ))}
-        </div>
-        <div className="search-field">
-          <Search size={16} />
-          <input
-            type="search"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder="搜索规则名称或编码"
-            aria-label="搜索规则"
-          />
-        </div>
-      </div>
-
-      {loading ? (
-        <LoadingBlock label="正在载入规则库" />
-      ) : visibleRules.length === 0 ? (
-        <EmptyState icon={Settings2} title="没有匹配的规则" />
-      ) : (
-        <div className="rules-table">
-          <div className="rules-head">
-            <span>规则</span>
-            <span>分类</span>
-            <span>严重级别</span>
-            <span>审批角色</span>
-            <span>状态</span>
-            <span />
-          </div>
-          {visibleRules.map((rule) => (
-            <button type="button" className="rule-row" key={rule.id} onClick={() => beginEdit(rule)}>
-              <span className="rule-name-cell">
-                <strong>{rule.name}</strong>
-                <small>{rule.code} · {rule.description}</small>
-              </span>
-              <span>{rule.category}</span>
-              <span><SeverityBadge severity={rule.severity} /></span>
-              <span>{rule.approver_role}</span>
-              <span className={rule.active ? "rule-active" : "rule-inactive"}>
-                {rule.active ? <CheckCircle2 size={14} /> : <CircleOff size={14} />}
-                {rule.active ? "启用" : "停用"}
-              </span>
-              <span><ChevronRight size={16} /></span>
-            </button>
-          ))}
-        </div>
-      )}
-
-      <Modal
-        open={Boolean(editing)}
-        onClose={saving ? () => {} : () => setEditing(null)}
-        title={editing?.name || "编辑规则"}
-        eyebrow={editing?.code}
-        width="wide"
-      >
-        {editing && (
-          <form className="dialog-form rule-form" onSubmit={saveRule}>
-            <div className="form-grid two">
-              <label className="form-field">
-                <span>规则名称</span>
-                <input
-                  value={editing.name}
-                  onChange={(event) => setEditing({ ...editing, name: event.target.value })}
-                />
-              </label>
-              <label className="form-field">
-                <span>严重级别</span>
-                <select
-                  value={editing.severity}
-                  onChange={(event) => setEditing({ ...editing, severity: event.target.value })}
-                >
-                  <option value="HIGH">高风险</option>
-                  <option value="MEDIUM">中风险</option>
-                  <option value="LOW">低风险</option>
-                </select>
-              </label>
-            </div>
-            <label className="form-field">
-              <span>规则说明</span>
-              <textarea
-                rows={3}
-                value={editing.description}
-                onChange={(event) => setEditing({ ...editing, description: event.target.value })}
-              />
-            </label>
-            <label className="form-field">
-              <span>修改建议</span>
-              <textarea
-                rows={3}
-                value={editing.suggestion}
-                onChange={(event) => setEditing({ ...editing, suggestion: event.target.value })}
-              />
-            </label>
-            <div className="form-grid three">
-              <label className="form-field">
-                <span>审批角色</span>
-                <input
-                  value={editing.approver_role}
-                  onChange={(event) => setEditing({ ...editing, approver_role: event.target.value })}
-                />
-              </label>
-              <label className="form-field">
-                <span>排序</span>
-                <input
-                  type="number"
-                  min="0"
-                  max="999"
-                  value={editing.sort_order}
-                  onChange={(event) => setEditing({ ...editing, sort_order: event.target.value })}
-                />
-              </label>
-              <label className="form-field">
-                <span>启用状态</span>
-                <select
-                  value={editing.active ? "true" : "false"}
-                  onChange={(event) => setEditing({ ...editing, active: event.target.value === "true" })}
-                >
-                  <option value="true">启用</option>
-                  <option value="false">停用</option>
-                </select>
-              </label>
-            </div>
-            <label className="form-field">
-              <span>检查器配置 JSON</span>
-              <textarea
-                className="code-textarea"
-                rows={8}
-                value={editing.configText}
-                onChange={(event) => setEditing({ ...editing, configText: event.target.value })}
-              />
-            </label>
-            {error && <div className="form-error"><AlertTriangle size={16} />{error}</div>}
-            <div className="dialog-actions">
-              <button type="button" className="button button-ghost" onClick={() => setEditing(null)} disabled={saving}>
-                取消
-              </button>
-              <button type="submit" className="button button-primary" disabled={saving}>
-                {saving ? <LoaderCircle size={17} className="spin" /> : <Settings2 size={17} />}
-                {saving ? "正在保存" : "保存规则"}
-              </button>
-            </div>
-          </form>
-        )}
-      </Modal>
-    </div>
-  );
-}
 
 const AUDIT_ACTIONS = [
   "ALL",
@@ -270,6 +35,11 @@ const AUDIT_ACTIONS = [
   "RULE_UPDATED",
   "EVALUATION_RUN",
 ];
+const AUDIT_ACTION_OPTIONS = AUDIT_ACTIONS.map((action) => ({
+  value: action,
+  label: action === "ALL" ? "全部事件" : ACTION_LABELS[action] || action,
+  hint: action === "ALL" ? "显示所有审计事件" : action,
+}));
 
 export function AuditPanel({ events, loading }) {
   const [query, setQuery] = useState("");
@@ -298,15 +68,13 @@ export function AuditPanel({ events, loading }) {
         </div>
       </section>
       <div className="admin-toolbar audit-toolbar">
-        <div className="select-wrap">
-          <Filter size={15} />
-          <select value={action} onChange={(event) => setAction(event.target.value)}>
-            {AUDIT_ACTIONS.map((item) => (
-              <option value={item} key={item}>{item === "ALL" ? "全部事件" : ACTION_LABELS[item] || item}</option>
-            ))}
-          </select>
-          <ChevronDown size={14} />
-        </div>
+        <SelectMenu
+          className="audit-action-select"
+          value={action}
+          onChange={setAction}
+          options={AUDIT_ACTION_OPTIONS}
+          ariaLabel="事件类型"
+        />
         <div className="search-field">
           <Search size={16} />
           <input
@@ -346,7 +114,6 @@ export function AuditPanel({ events, loading }) {
     </div>
   );
 }
-
 function MetricCell({ label, value, suffix, low }) {
   return (
     <div className={`eval-metric ${low ? "low" : ""}`}>
@@ -380,11 +147,11 @@ export function EvaluationPanel({ evaluation, loading, onRun }) {
         <div>
           <span className="eyebrow">OFFLINE EVALUATION</span>
           <h1>离线评测</h1>
-          <p>使用固定合同样例检查字段抽取和风险识别，并以基线阈值阻止明显回归。</p>
+          <p>使用固定合同样例检查字段抽取、条款定位和风险识别，并以基线阈值阻止明显回归。</p>
         </div>
         <button type="button" className="button button-primary" onClick={run} disabled={running}>
           {running ? <LoaderCircle size={17} className="spin" /> : <Play size={17} />}
-          {running ? "正在运行" : "运行 60 例评测"}
+          {running ? "正在运行" : "运行 200+ 例评测"}
         </button>
       </section>
 
@@ -395,7 +162,7 @@ export function EvaluationPanel({ evaluation, loading, onRun }) {
         <EmptyState
           icon={Activity}
           title="尚未运行评测"
-          description="运行 60 份脱敏合同样例，验证字段抽取、风险识别和回归门槛。"
+          description="运行 201 份合成脱敏回归样例，验证字段抽取、风险识别和回归门槛。"
           action={<button type="button" className="button button-secondary" onClick={run}>运行首次评测</button>}
         />
       ) : (
@@ -424,8 +191,34 @@ export function EvaluationPanel({ evaluation, loading, onRun }) {
             <MetricCell label="风险精确率" value={`${Math.round(metrics.finding_precision * 100)}%`} suffix="precision" low={metrics.finding_precision < 0.9} />
             <MetricCell label="风险召回率" value={`${Math.round(metrics.finding_recall * 100)}%`} suffix="recall" low={metrics.finding_recall < 0.9} />
             <MetricCell label="F1" value={`${Math.round(metrics.finding_f1 * 100)}%`} suffix="整体平衡" low={metrics.finding_f1 < 0.9} />
+            <MetricCell label="误报率" value={`${Math.round((metrics.false_positive_rate || 0) * 100)}%`} suffix="false positive" low={(metrics.false_positive_rate || 0) > 0.1} />
+            <MetricCell label="证据定位" value={`${Math.round((metrics.evidence_accuracy || 0) * 100)}%`} suffix={`${metrics.evidence_correct || 0}/${metrics.evidence_total || 0}`} low={(metrics.evidence_accuracy || 0) < 0.9} />
             <MetricCell label="案例命中" value={`${metrics.exact_case_matches}/${metrics.case_count}`} suffix="exact" />
           </section>
+          <section className={`dataset-kind-note ${metrics.dataset_kind === "real_redacted" ? "real" : ""}`}>
+            <ShieldCheck size={17} />
+            <span>
+              <strong>{metrics.dataset_kind === "real_redacted" ? "已授权真实脱敏数据" : "合成脱敏回归数据"}</strong>
+              <small>
+                {metrics.dataset_kind === "real_redacted"
+                  ? `授权引用：${metrics.source_authorization_ref || "未记录"}`
+                  : "用于确定性 CI 回归，不代表真实合同泛化能力。"}
+              </small>
+            </span>
+          </section>
+          {metrics.by_contract_type && (
+            <section className="evaluation-metrics type-metrics">
+              {Object.entries(metrics.by_contract_type).map(([contractType, item]) => (
+                <MetricCell
+                  key={contractType}
+                  label={`${TYPE_LABELS[contractType] || contractType} · ${item.case_count} 例`}
+                  value={`${Math.round(item.finding_recall * 100)}%`}
+                  suffix={`召回 · 字段 ${Math.round(item.field_accuracy * 100)}% · 误报 ${Math.round(item.false_positive_rate * 100)}%`}
+                  low={item.finding_recall < 0.85 || item.false_positive_rate > 0.15}
+                />
+              ))}
+            </section>
+          )}
 
           <section className="evaluation-cases">
             <div className="section-heading">
@@ -499,7 +292,6 @@ export function RuleGovernancePanel({
   const activeSet = ruleSets.find((item) => item.contract_type === type);
   const versions = [...(activeSet?.versions || [])].sort((a, b) => b.version_no - a.version_no);
   const published = versions.find((item) => item.status === "PUBLISHED");
-  const drafts = versions.filter((item) => ["DRAFT", "TESTING"].includes(item.status));
 
   function openVersion(version) {
     setSelectedVersion(version);

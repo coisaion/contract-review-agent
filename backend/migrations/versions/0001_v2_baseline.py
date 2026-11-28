@@ -1,4 +1,4 @@
-"""V2 baseline schema.
+"""Frozen V2 baseline schema snapshot.
 
 Revision ID: 0001_v2_baseline
 Revises:
@@ -9,8 +9,7 @@ from __future__ import annotations
 from alembic import op
 from sqlalchemy import inspect
 
-from app.database import Base
-from app import models  # noqa: F401
+from migrations.baseline_schema import BASELINE_METADATA
 
 
 revision = "0001_v2_baseline"
@@ -42,8 +41,8 @@ def upgrade() -> None:
                 "请先运行 scripts/import_v1_sqlite.py 导入到新的 V2 数据库，"
                 "或备份 V1 数据后使用空数据库执行 alembic upgrade head。"
             )
-    Base.metadata.create_all(bind=bind)
+    BASELINE_METADATA.create_all(bind=bind)
 
 
 def downgrade() -> None:
-    Base.metadata.drop_all(bind=op.get_bind())
+    BASELINE_METADATA.drop_all(bind=op.get_bind())

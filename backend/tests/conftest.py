@@ -7,6 +7,7 @@ from docx import Document
 from fastapi.testclient import TestClient
 
 from app.config import Settings
+from app.auth.service import CSRF_COOKIE
 from app.main import create_app
 
 
@@ -35,6 +36,9 @@ def login(client: TestClient, role: str = "submitter") -> dict:
         json={"email": EMAILS[role], "password": PASSWORD},
     )
     assert response.status_code == 200, response.text
+    csrf_token = client.cookies.get(CSRF_COOKIE)
+    assert csrf_token
+    client.headers["X-CSRF-Token"] = csrf_token
     return response.json()["user"]
 
 
@@ -46,6 +50,8 @@ def client(tmp_path):
         data_dir=tmp_path / "data",
         task_mode="inline",
         ocr_enabled=True,
+        approval_scheduler_enabled=False,
+        task_requeue_enabled=False,
     )
     app = create_app(settings)
     with TestClient(app) as test_client:
@@ -59,6 +65,8 @@ def demo_client(tmp_path):
         database_url=f"sqlite:///{(tmp_path / 'demo.db').as_posix()}",
         data_dir=tmp_path / "data",
         task_mode="inline",
+        approval_scheduler_enabled=False,
+        task_requeue_enabled=False,
     )
     app = create_app(settings)
     with TestClient(app) as test_client:

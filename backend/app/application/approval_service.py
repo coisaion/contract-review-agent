@@ -10,14 +10,17 @@ from sqlalchemy.orm import Session
 
 from app.application.audit import record_audit
 from app.application.notifications import create_notification
+from app.application.workflow_templates import WorkflowTemplateService
+from app.constants import (
+    APPROVAL_ROLE_LABELS,
+    LEAD_ROLES,
+    ROLE_ADMIN,
+    ROLE_LEGAL,
+)
 from app.models import Approval, ApprovalStep, Contract, User, utc_now
 
 
-ROLE_LABELS = {
-    "legal": "法务",
-    "legal_lead": "法务主管",
-    "finance": "财务",
-}
+ROLE_LABELS = APPROVAL_ROLE_LABELS
 
 
 def _user_for_role(db: Session, role: str, preferred_id: str | None = None) -> User:
@@ -68,7 +71,7 @@ class ApprovalService:
         assigned_legal_id: str | None = None,
         due_at: datetime | None = None,
     ) -> Contract:
-        if contract.owner_id != actor.id and actor.role != "admin":
+        if contract.owner_id != actor.id and actor.role != ROLE_ADMIN:
             raise HTTPException(status_code=403, detail="仅提交人或管理员可提交审批")
         if contract.status in {"PENDING_REVIEW", "APPROVED"}:
             raise HTTPException(status_code=409, detail="当前合同不能重复提交审批")
@@ -78,21 +81,41 @@ class ApprovalService:
         preferred_legal_id = (
             assigned_legal_id if assigned_legal_id is not None else contract.assigned_legal_id
         )
-        legal_user = _user_for_role(self.db, "legal", preferred_legal_id)
+        legal_user = _user_for_role(self.db, ROLE_LEGAL, preferred_legal_id)
         contract.assigned_legal_id = legal_user.id
         contract.legal_owner_id = legal_user.id
         contract.due_at = due_at
         contract.approval_round += 1
         contract.status = "PENDING_REVIEW"
 
-        roles = ["legal"]
-        if contract.risk_level == "HIGH":
-            roles.append("legal_lead")
-        if contract.contract_type in {"PROCUREMENT", "SERVICE"} and (contract.amount or 0) >= 500_000:
-            roles = ["legal", "finance", "legal_lead"]
-        roles = list(dict.fromkeys(roles))
-        for index, role in enumerate(roles, start=1):
-            assignee = legal_user if role == "legal" else _user_for_role(self.db, role)
+        template = WorkflowTemplateService(self.db).match(contract)
+        if template is None:
+            raise HTTPException(
+                status_code=409,
+                detail="当前合同没有匹配的审批模板，请先在审批流程中完成配置",
+            )
+        configured_steps = list(template.steps)
+        contract.approval_template_id = template.id
+
+        for index, configured in enumerate(configured_steps, start=1):
+            role = configured["role"]
+            preferred_user = configured.get("user_id")
+            if role == ROLE_LEGAL and not preferred_user:
+                assignee = legal_user
+            else:
+                assignee = _user_for_role(self.db, role, preferred_user)
+            escalation_user_id = configured.get("escalate_to_user_id")
+            if escalation_user_id is not None:
+                escalation_user = self.db.get(User, escalation_user_id)
+                if (
+                    escalation_user is None
+                    or not escalation_user.is_active
+                    or escalation_user.role not in LEAD_ROLES
+                ):
+                    raise HTTPException(
+                        status_code=422,
+                        detail="审批模板中的升级审批人无效",
+                    )
             step = ApprovalStep(
                 id=f"stp_{uuid.uuid4().hex[:12]}",
                 contract_id=contract.id,
@@ -101,6 +124,8 @@ class ApprovalService:
                 step_no=index,
                 role_required=role,
                 assignee_id=assignee.id,
+                escalation_user_id=escalation_user_id,
+                escalation_after_hours=configured.get("timeout_hours"),
                 status="PENDING" if index == 1 else "WAITING",
                 due_at=due_at,
                 started_at=utc_now() if index == 1 else None,
@@ -148,6 +173,68 @@ class ApprovalService:
             ) from exc
         return contract
 
+    def transfer(
+        self,
+        *,
+        contract: Contract,
+        actor: User,
+        step_id: str,
+        target_user_id: str,
+        note: str,
+    ) -> Contract:
+        step = next(
+            (item for item in contract.approval_steps if item.id == step_id),
+            None,
+        )
+        if step is None:
+            raise HTTPException(status_code=404, detail="审批步骤不存在")
+        if step.status != "PENDING" or contract.status != "PENDING_REVIEW":
+            raise HTTPException(status_code=409, detail="只有处理中的审批步骤可以转交")
+        if actor.role != ROLE_ADMIN and actor.id != step.assignee_id:
+            raise HTTPException(status_code=403, detail="只有当前审批人或管理员可转交")
+        target = self.db.get(User, target_user_id)
+        if target is None or not target.is_active or target.role != step.role_required:
+            raise HTTPException(status_code=422, detail="转交对象必须是同角色的有效用户")
+        old_assignee = step.assignee_id
+        step.delegated_from_id = old_assignee
+        step.assignee_id = target.id
+        if step.role_required == ROLE_LEGAL:
+            contract.assigned_legal_id = target.id
+            contract.legal_owner_id = target.id
+        create_notification(
+            self.db,
+            user_id=target.id,
+            contract_id=contract.id,
+            notification_type="APPROVAL_DELEGATED",
+            title="合同审批已转交给你",
+            message=f"合同《{contract.title}》的审批已转交：{note}",
+            dedupe_key=f"delegated:{step.id}:{target.id}",
+        )
+        if old_assignee and old_assignee != target.id:
+            create_notification(
+                self.db,
+                user_id=old_assignee,
+                contract_id=contract.id,
+                notification_type="APPROVAL_DELEGATED_OUT",
+                title="审批已转交",
+                message=f"合同《{contract.title}》审批已转交给 {target.name}。",
+            )
+        record_audit(
+            self.db,
+            actor_id=actor.id,
+            contract_id=contract.id,
+            action="APPROVAL_STEP_TRANSFERRED",
+            summary=f"审批步骤转交给 {target.name}",
+            detail={
+                "step_id": step.id,
+                "from_user_id": old_assignee,
+                "to_user_id": target.id,
+                "note": note,
+            },
+        )
+        self.db.commit()
+        return contract
+
     def assign(
         self,
         *,
@@ -156,10 +243,10 @@ class ApprovalService:
         assigned_legal_id: str,
         due_at: datetime | None,
     ) -> Contract:
-        if actor.role not in {"legal_lead", "admin"}:
+        if actor.role not in LEAD_ROLES:
             raise HTTPException(status_code=403, detail="仅法务主管或管理员可指派法务")
         legal = self.db.get(User, assigned_legal_id)
-        if legal is None or legal.role != "legal" or not legal.is_active:
+        if legal is None or legal.role != ROLE_LEGAL or not legal.is_active:
             raise HTTPException(status_code=422, detail="指派的用户不是有效法务")
         contract.assigned_legal_id = legal.id
         contract.legal_owner_id = legal.id
@@ -173,7 +260,7 @@ class ApprovalService:
             ),
             None,
         )
-        if current and current.role_required == "legal" and current.status in {"PENDING", "WAITING"}:
+        if current and current.role_required == ROLE_LEGAL and current.status in {"PENDING", "WAITING"}:
             current.assignee_id = legal.id
             if due_at is not None:
                 current.due_at = due_at
@@ -219,7 +306,7 @@ class ApprovalService:
         )
         if current is None or current.status != "PENDING":
             raise HTTPException(status_code=409, detail="当前没有可处理的审批步骤")
-        if actor.role != "admin":
+        if actor.role != ROLE_ADMIN:
             if actor.role != current.role_required:
                 raise HTTPException(status_code=403, detail="当前审批步骤不属于你的角色")
             if current.assignee_id and current.assignee_id != actor.id:
@@ -322,7 +409,7 @@ class ApprovalService:
         return contract
 
     def remind(self, *, contract: Contract, actor: User, message: str) -> Contract:
-        if actor.role not in {"legal_lead", "admin"}:
+        if actor.role not in LEAD_ROLES:
             raise HTTPException(status_code=403, detail="仅法务主管或管理员可催办")
         if contract.status != "PENDING_REVIEW":
             raise HTTPException(status_code=409, detail="当前合同不在审批中")

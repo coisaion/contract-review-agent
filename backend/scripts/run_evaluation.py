@@ -22,7 +22,7 @@ def main() -> int:
             admin = db.get(User, "user-admin")
             if admin is None:
                 raise RuntimeError("admin user was not seeded")
-            result = run_evaluation(db, actor=admin, dataset="pilot-redacted-60.json")
+            result = run_evaluation(db, actor=admin, dataset="pilot-redacted-200.json")
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0 if result["status"] == "PASS" else 1
     finally:

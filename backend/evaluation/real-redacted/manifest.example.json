@@ -1,0 +1,33 @@
+{
+  "dataset_id": "legal-approved-2026-q4",
+  "source_authorization_ref": "DPA-2026-0142",
+  "consent_confirmed": true,
+  "redaction_verified": true,
+  "description": "Authorized, double-reviewed real contracts for field and risk evaluation.",
+  "cases": [
+    {
+      "id": "nda-001",
+      "title": "示例：已脱敏保密协议",
+      "contract_type": "NDA",
+      "file": "authorized/nda-001-redacted.docx",
+      "expected": {
+        "contract_type": "NDA",
+        "fields": {
+          "counterparty": "北京示例科技有限公司",
+          "governing_law": "中华人民共和国法律"
+        },
+        "risk_codes": [
+          "NDA-TERM"
+        ],
+        "severity": {
+          "NDA-TERM": "MEDIUM"
+        },
+        "evidence_terms": {
+          "NDA-TERM": [
+            "保密期限为十年"
+          ]
+        }
+      }
+    }
+  ]
+}

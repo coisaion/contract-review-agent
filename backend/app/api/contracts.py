@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
-from sqlalchemy import select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import CurrentUser, DbSession, RuntimeSettings
@@ -13,20 +14,75 @@ from app.application.contract_service import ContractService
 from app.application.serializers import contract_detail, contract_summary
 from app.application.report_service import ReportService
 from app.auth.permissions import can_view_contract
+from app.constants import (
+    CONTRACT_TYPES,
+    RISK_LEVELS,
+    ROLE_FINANCE,
+    ROLE_LEGAL,
+    ROLE_SUBMITTER,
+)
 from app.models import Approval, ApprovalStep, Contract, ContractVersion, ProcessingJob
 from app.schemas import (
     ApprovalCreate,
+    ApprovalTransferRequest,
     AssignmentUpdate,
     ReminderCreate,
     RiskUpdate,
     SubmitRequest,
 )
-from app.tasks.runner import enqueue_processing_job
+from app.tasks.runner import TaskEnqueueError, enqueue_processing_job
 from app.tools.comparison import compare_versions
 
 
 router = APIRouter(prefix="/contracts", tags=["contracts"])
 UPLOAD_CHUNK_SIZE = 1024 * 1024
+
+
+def _enqueue_processing(service: ContractService, job_id: str, settings) -> None:
+    try:
+        enqueue_processing_job(job_id, settings)
+    except TaskEnqueueError as exc:
+        service.mark_enqueue_failed(job_id, str(exc))
+        raise HTTPException(
+            status_code=503,
+            detail="处理任务已保存但入队失败，请稍后重试",
+        ) from exc
+
+
+def _contract_scope(actor):
+    if actor.role == ROLE_SUBMITTER:
+        return [Contract.owner_id == actor.id]
+    if actor.role == ROLE_LEGAL:
+        return [
+            or_(
+                Contract.assigned_legal_id == actor.id,
+                Contract.legal_owner_id == actor.id,
+                Contract.approval_steps.any(
+                    and_(
+                        ApprovalStep.assignee_id == actor.id,
+                        ApprovalStep.role_required == ROLE_LEGAL,
+                        ApprovalStep.status.in_(("PENDING", "WAITING")),
+                    )
+                ),
+            )
+        ]
+    if actor.role == ROLE_FINANCE:
+        return [Contract.approval_steps.any(ApprovalStep.assignee_id == actor.id)]
+    return []
+
+
+def _contract_load_options():
+    return (
+        selectinload(Contract.versions).selectinload(ContractVersion.risks),
+        selectinload(Contract.approval_steps).selectinload(ApprovalStep.assignee),
+        selectinload(Contract.approval_steps).selectinload(ApprovalStep.delegated_from),
+        selectinload(Contract.approval_steps).selectinload(ApprovalStep.escalated_from),
+        selectinload(Contract.approval_steps).selectinload(ApprovalStep.escalation_user),
+        selectinload(Contract.owner),
+        selectinload(Contract.legal_owner),
+        selectinload(Contract.assigned_legal),
+        selectinload(Contract.approval_template),
+    )
 
 
 def _read_upload_limited(file: UploadFile, request: Request, settings) -> bytes:
@@ -63,32 +119,120 @@ def list_contracts(
     actor: CurrentUser,
     status: str | None = None,
     contract_type: str | None = None,
+    limit: int = Query(default=100, ge=1, le=500),
 ) -> list[dict]:
     statement = (
         select(Contract)
-        .options(
-            selectinload(Contract.versions).selectinload(ContractVersion.risks),
-            selectinload(Contract.approval_steps).selectinload(ApprovalStep.assignee),
-            selectinload(Contract.owner),
-            selectinload(Contract.legal_owner),
-            selectinload(Contract.assigned_legal),
-        )
+        .options(*_contract_load_options())
         .order_by(Contract.updated_at.desc())
+        .limit(limit)
     )
     if status:
         statement = statement.where(Contract.status == status)
     if contract_type:
         statement = statement.where(Contract.contract_type == contract_type)
-    if actor.role == "submitter":
-        statement = statement.where(Contract.owner_id == actor.id)
-    elif actor.role == "legal":
-        statement = statement.where(Contract.assigned_legal_id == actor.id)
-    elif actor.role == "finance":
-        statement = statement.where(
-            Contract.approval_steps.any(ApprovalStep.assignee_id == actor.id)
-        )
+    statement = statement.where(*_contract_scope(actor))
     contracts = list(db.scalars(statement))
     return [contract_summary(contract) for contract in contracts]
+
+
+@router.get("/summary")
+def contract_summary_counts(db: DbSession, actor: CurrentUser) -> dict:
+    scope = _contract_scope(actor)
+    status_rows = db.execute(
+        select(Contract.status, func.count(Contract.id))
+        .where(*scope)
+        .group_by(Contract.status)
+    ).all()
+    risk_rows = db.execute(
+        select(Contract.risk_level, func.count(Contract.id))
+        .where(*scope)
+        .group_by(Contract.risk_level)
+    ).all()
+    status_counts = {str(key): int(value) for key, value in status_rows}
+    risk_counts = {str(key): int(value) for key, value in risk_rows}
+    total = int(db.scalar(select(func.count(Contract.id)).where(*scope)) or 0)
+    queue_status = (
+        "CHANGES_REQUESTED" if actor.role == ROLE_SUBMITTER else "PENDING_REVIEW"
+    )
+    return {
+        "total": total,
+        "status_counts": status_counts,
+        "risk_counts": risk_counts,
+        "queue_count": status_counts.get(queue_status, 0),
+    }
+
+
+@router.get("/search")
+def search_contracts(
+    db: DbSession,
+    actor: CurrentUser,
+    q: str = "",
+    status: str | None = None,
+    contract_type: str | None = None,
+    risk_level: str | None = None,
+    counterparty: str | None = None,
+    amount_min: float | None = Query(default=None, ge=0),
+    amount_max: float | None = Query(default=None, ge=0),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+) -> dict:
+    if amount_min is not None and amount_max is not None and amount_min > amount_max:
+        raise HTTPException(status_code=422, detail="最低金额不能高于最高金额")
+    filters = list(_contract_scope(actor))
+    if status:
+        filters.append(Contract.status == status)
+    if contract_type:
+        normalized_type = contract_type.upper()
+        if normalized_type not in CONTRACT_TYPES:
+            raise HTTPException(status_code=422, detail="合同类型无效")
+        filters.append(Contract.contract_type == normalized_type)
+    if risk_level:
+        normalized_risk = risk_level.upper()
+        if normalized_risk not in RISK_LEVELS:
+            raise HTTPException(status_code=422, detail="风险等级无效")
+        filters.append(Contract.risk_level == normalized_risk)
+    if counterparty:
+        filters.append(Contract.counterparty.ilike(f"%{counterparty.strip()}%"))
+    if amount_min is not None:
+        filters.append(Contract.amount >= amount_min)
+    if amount_max is not None:
+        filters.append(Contract.amount <= amount_max)
+
+    query_text = q.strip()
+    if query_text:
+        if db.bind is not None and db.bind.dialect.name == "postgresql":
+            ts_vector = func.to_tsvector(
+                "simple",
+                func.coalesce(Contract.search_text, ""),
+            )
+            ts_query = func.plainto_tsquery("simple", query_text)
+            filters.append(
+                or_(
+                    ts_vector.op("@@")(ts_query),
+                    Contract.search_text.ilike(f"%{query_text}%"),
+                )
+            )
+        else:
+            filters.append(Contract.search_text.ilike(f"%{query_text}%"))
+
+    total = int(db.scalar(select(func.count(Contract.id)).where(*filters)) or 0)
+    statement = (
+        select(Contract)
+        .where(*filters)
+        .options(*_contract_load_options())
+        .order_by(Contract.updated_at.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    )
+    contracts = list(db.scalars(statement))
+    return {
+        "items": [contract_summary(contract) for contract in contracts],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "pages": math.ceil(total / page_size) if total else 0,
+    }
 
 
 @router.post("", status_code=201)
@@ -113,7 +257,7 @@ def upload_contract(
         title=title,
         contract_type_hint=contract_type_hint,
     )
-    enqueue_processing_job(job.id, settings)
+    _enqueue_processing(service, job.id, settings)
     refreshed = service.get_contract(contract.id)
     return contract_detail(refreshed)
 
@@ -218,6 +362,25 @@ def remind_contract(
     return contract_detail(contract)
 
 
+@router.post("/{contract_id}/approval-steps/{step_id}/transfer")
+def transfer_approval_step(
+    contract_id: str,
+    step_id: str,
+    payload: ApprovalTransferRequest,
+    db: DbSession,
+    actor: CurrentUser,
+    settings: RuntimeSettings,
+) -> dict:
+    contract = ContractService(db, settings).transfer(
+        contract_id,
+        step_id,
+        actor,
+        payload.target_user_id,
+        payload.note,
+    )
+    return contract_detail(contract)
+
+
 @router.post("/{contract_id}/versions")
 def upload_version(
     request: Request,
@@ -241,7 +404,7 @@ def upload_version(
         title=title,
         contract_type_hint=contract_type_hint,
     )
-    enqueue_processing_job(job.id, settings)
+    _enqueue_processing(service, job.id, settings)
     return contract_detail(service.get_contract(contract.id))
 
 
@@ -327,7 +490,7 @@ def retry_processing(
     if job.version.version_no == contract.latest_version_no:
         contract.processing_status = "QUEUED"
     db.commit()
-    enqueue_processing_job(job.id, settings)
+    _enqueue_processing(ContractService(db, settings), job.id, settings)
     return contract_detail(ContractService(db, settings).get_contract(contract_id))
 
 

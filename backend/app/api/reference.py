@@ -3,8 +3,8 @@ from __future__ import annotations
 from fastapi import APIRouter
 from sqlalchemy import select
 
-from app.api.deps import CurrentUser, DbSession
-from app.application.serializers import rule_dict, user_dict
+from app.api.deps import CurrentUser, DbSession, RuntimeSettings
+from app.application.serializers import rule_dict, user_directory_dict
 from app.models import Rule, User
 
 
@@ -13,8 +13,24 @@ router = APIRouter(tags=["reference"])
 
 @router.get("/users")
 def list_users(db: DbSession, _actor: CurrentUser) -> list[dict]:
-    users = list(db.scalars(select(User).order_by(User.created_at)))
-    return [user_dict(user) for user in users]
+    users = list(
+        db.scalars(
+            select(User)
+            .where(User.is_active.is_(True))
+            .order_by(User.created_at)
+        )
+    )
+    return [user_directory_dict(user) for user in users]
+
+
+@router.get("/system/config")
+def system_config(
+    _actor: CurrentUser,
+    settings: RuntimeSettings,
+) -> dict:
+    return {
+        "max_upload_mb": settings.max_upload_mb,
+    }
 
 
 @router.get("/rules")

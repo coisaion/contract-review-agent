@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from logging.config import fileConfig
+from pathlib import Path
 
 from alembic import context
 from sqlalchemy import engine_from_config, pool
@@ -15,13 +16,21 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 settings = get_settings()
-config.set_main_option("sqlalchemy.url", settings.database_url.replace("%", "%%"))
+database_url = settings.database_url
+if database_url.startswith("sqlite:///./"):
+    relative_path = database_url.removeprefix("sqlite:///./")
+    backend_root = Path(__file__).resolve().parents[1]
+    application_root = (
+        backend_root.parent if backend_root.name == "backend" else backend_root
+    )
+    database_url = f"sqlite:///{(application_root / relative_path).resolve().as_posix()}"
+config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
 target_metadata = Base.metadata
 
 
 def run_migrations_offline() -> None:
     context.configure(
-        url=settings.database_url,
+        url=database_url,
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},

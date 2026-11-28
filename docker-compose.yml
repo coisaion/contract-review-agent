@@ -15,6 +15,9 @@ services:
 
   redis:
     image: redis:7-alpine
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -33,8 +36,16 @@ services:
       TASK_MODE: redis
       REDIS_URL: redis://redis:6379/0
       TASK_QUEUE_NAME: contract-review
+      TASK_REQUEUE_ENABLED: "true"
+      TASK_REQUEUE_AFTER_SECONDS: "900"
+      TASK_REQUEUE_INTERVAL_SECONDS: "60"
       SESSION_COOKIE_SECURE: "false"
+      APPROVAL_SCHEDULER_ENABLED: "true"
+      METRICS_ENABLED: "true"
+      METRICS_TOKEN: ${METRICS_TOKEN:-local-metrics-token}
       OCR_ENABLED: "true"
+      OCR_TIMEOUT_SECONDS: "180"
+      OCR_WORKER_CONCURRENCY: "1"
     command:
       - sh
       - -c
@@ -46,6 +57,16 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
 
   worker:
     build:
@@ -58,14 +79,34 @@ services:
       REDIS_URL: redis://redis:6379/0
       TASK_QUEUE_NAME: contract-review
       OCR_ENABLED: "true"
+      OCR_TIMEOUT_SECONDS: "180"
+      OCR_WORKER_CONCURRENCY: "1"
     volumes:
       - contract_files:/app/data
-    command: rq worker contract-review --url redis://redis:6379/0
+    command: rq worker contract-review --url redis://redis:6379/0 --concurrency 1
     depends_on:
       db:
         condition: service_healthy
       redis:
         condition: service_healthy
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    environment:
+      METRICS_TOKEN: ${METRICS_TOKEN:-local-metrics-token}
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --config.expand-env
+      - --storage.tsdb.path=/prometheus
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/alert-rules.yml:/etc/prometheus/alert-rules.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "9090:9090"
+    depends_on:
+      api:
+        condition: service_started
 
   web:
     build:
@@ -73,8 +114,11 @@ services:
     ports:
       - "8080:80"
     depends_on:
-      - api
+      api:
+        condition: service_healthy
 
 volumes:
   postgres_data:
+  redis_data:
   contract_files:
+  prometheus_data:

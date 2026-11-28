@@ -1,20 +1,86 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, LoaderCircle, Scale } from "lucide-react";
 import { api, ApiError } from "./lib/api";
-import { AuditPanel, EvaluationPanel, RuleGovernancePanel } from "./components/AdminViews";
+import {
+  AuditPanel,
+  EvaluationPanel,
+  RuleGovernancePanel,
+} from "./components/AdminViews";
+import { ApprovalTemplatesPanel } from "./components/ApprovalTemplatesPanel";
 import ContractWorkspace from "./components/ContractWorkspace";
 import Dashboard from "./components/Dashboard";
 import { UploadDialog } from "./components/Dialogs";
-import { ChangePasswordDialog, LoginScreen } from "./components/AuthScreens";
+import {
+  ChangePasswordDialog,
+  ForgotPasswordDialog,
+  LoginScreen,
+  SessionsDialog,
+} from "./components/AuthScreens";
 import { Sidebar, TopBar } from "./components/Shell";
 import { EmptyState, Toast } from "./components/UI";
-import { isProcessing, queueContracts } from "./lib/tasks";
+import { LEAD_ROLES, ROLE_ADMIN, queueStatusForRole } from "./lib/roles";
+import { isProcessing } from "./lib/tasks";
+
+function readInitialAuthParams() {
+  if (typeof window === "undefined") {
+    return { resetToken: "", ssoError: "" };
+  }
+  const query = new URLSearchParams(window.location.search);
+  const hash = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+  return {
+    resetToken: query.get("reset_token") || hash.get("reset_token") || "",
+    ssoError: query.get("sso_error") || hash.get("sso_error") || "",
+  };
+}
+
+const INITIAL_AUTH_PARAMS = readInitialAuthParams();
+const ROUTABLE_SECTIONS = new Set([
+  "dashboard",
+  "queue",
+  "contract",
+  "rules",
+  "approval-templates",
+  "audit",
+  "evaluation",
+]);
+
+function readAppRoute() {
+  if (typeof window === "undefined") {
+    return { section: "dashboard", contractId: null };
+  }
+  const params = new URLSearchParams(window.location.search);
+  const requested = params.get("view") || "dashboard";
+  const section = ROUTABLE_SECTIONS.has(requested) ? requested : "dashboard";
+  const contractId = section === "contract" ? params.get("contract") : null;
+  if (section === "contract" && !contractId) {
+    return { section: "dashboard", contractId: null };
+  }
+  return { section, contractId };
+}
+
+function writeAppRoute(section, contractId = null, { replace = false } = {}) {
+  if (typeof window === "undefined") return;
+  const url = new URL(window.location.href);
+  if (section === "dashboard") {
+    url.searchParams.delete("view");
+  } else {
+    url.searchParams.set("view", section);
+  }
+  if (section === "contract" && contractId) {
+    url.searchParams.set("contract", contractId);
+  } else {
+    url.searchParams.delete("contract");
+  }
+  window.history[replace ? "replaceState" : "pushState"]({}, "", url);
+}
+
+const INITIAL_ROUTE = readAppRoute();
 
 function StartupScreen() {
   return (
     <div className="startup-screen">
       <div className="startup-mark"><Scale size={30} strokeWidth={1.5} /></div>
-      <span className="eyebrow">CONTRACT REVIEW AGENT V2</span>
+      <span className="eyebrow">CONTRACT REVIEW AGENT V3.1</span>
       <h1>契约镜</h1>
       <div className="startup-loading">
         <LoaderCircle size={18} className="spin" />
@@ -31,17 +97,35 @@ export default function App() {
   const [booting, setBooting] = useState(true);
   const [currentUser, setCurrentUser] = useState(null);
   const [contracts, setContracts] = useState([]);
+  const [contractPage, setContractPage] = useState({
+    page: 1,
+    page_size: 20,
+    pages: 0,
+    total: 0,
+  });
+  const [contractQuery, setContractQuery] = useState({
+    q: "",
+    status: "",
+    risk_level: "",
+    page: 1,
+    page_size: 20,
+  });
+  const [contractSummary, setContractSummary] = useState(null);
   const [contractsLoading, setContractsLoading] = useState(false);
-  const [section, setSection] = useState("dashboard");
-  const [selectedId, setSelectedId] = useState(null);
+  const [section, setSection] = useState(INITIAL_ROUTE.section);
+  const [selectedId, setSelectedId] = useState(INITIAL_ROUTE.contractId);
   const [detail, setDetail] = useState(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState("");
   const [users, setUsers] = useState([]);
+  const [serverConfig, setServerConfig] = useState({ max_upload_mb: 20 });
   const [notifications, setNotifications] = useState([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const [ruleSets, setRuleSets] = useState([]);
   const [ruleSetsLoading, setRuleSetsLoading] = useState(false);
+  const [approvalTemplates, setApprovalTemplates] = useState([]);
+  const [approvalTemplateContracts, setApprovalTemplateContracts] = useState([]);
+  const [approvalTemplatesLoading, setApprovalTemplatesLoading] = useState(false);
   const [auditEvents, setAuditEvents] = useState([]);
   const [auditLoading, setAuditLoading] = useState(false);
   const [evaluation, setEvaluation] = useState(null);
@@ -49,8 +133,23 @@ export default function App() {
   const [uploadOpen, setUploadOpen] = useState(false);
   const [uploadMode, setUploadMode] = useState("create");
   const [passwordOpen, setPasswordOpen] = useState(false);
+  const [loginNotice, setLoginNotice] = useState(
+    INITIAL_AUTH_PARAMS.ssoError
+      ? `企业单点登录失败：${INITIAL_AUTH_PARAMS.ssoError}`
+      : "",
+  );
+  const [forgotPasswordOpen, setForgotPasswordOpen] = useState(
+    Boolean(INITIAL_AUTH_PARAMS.resetToken),
+  );
+  const [passwordResetToken, setPasswordResetToken] = useState(
+    INITIAL_AUTH_PARAMS.resetToken,
+  );
+  const [sessionsOpen, setSessionsOpen] = useState(false);
+  const [sessionsLoading, setSessionsLoading] = useState(false);
+  const [sessions, setSessions] = useState([]);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [toast, setToast] = useState(null);
+  const contractRequestRef = useRef(0);
 
   const notify = useCallback((message, kind = "success") => {
     setToast({ message, kind, id: Date.now() });
@@ -69,14 +168,47 @@ export default function App() {
     if (meta) meta.setAttribute("content", theme === "dark" ? "#0e0f12" : "#ffffff");
   }, [theme]);
 
-  const loadContracts = useCallback(async (silent = false) => {
+  useEffect(() => {
+    if (!INITIAL_AUTH_PARAMS.resetToken && !INITIAL_AUTH_PARAMS.ssoError) {
+      return;
+    }
+    const url = new URL(window.location.href);
+    url.searchParams.delete("reset_token");
+    url.searchParams.delete("sso_error");
+    const hash = new URLSearchParams(url.hash.replace(/^#/, ""));
+    hash.delete("reset_token");
+    hash.delete("sso_error");
+    url.hash = hash.toString();
+    window.history.replaceState({}, "", url);
+  }, []);
+
+  const loadContracts = useCallback(async (silent = false, overrides = {}) => {
+    const requestId = ++contractRequestRef.current;
     if (!silent) setContractsLoading(true);
     try {
-      setContracts(await api.contracts());
+      const data = await api.searchContracts({ ...contractQuery, ...overrides });
+      if (requestId !== contractRequestRef.current) return;
+      setContracts(data.items);
+      setContractPage({
+        page: data.page,
+        page_size: data.page_size,
+        pages: data.pages,
+        total: data.total,
+      });
     } catch (err) {
       if (err.status !== 401) notify(err.message, "error");
     } finally {
-      if (!silent) setContractsLoading(false);
+      if (!silent && requestId === contractRequestRef.current) {
+        setContractsLoading(false);
+      }
+    }
+  }, [contractQuery, notify]);
+
+  const loadContractSummary = useCallback(async () => {
+    try {
+      setContractSummary(await api.contractSummary());
+    } catch (err) {
+      if (err.status !== 401) notify(err.message, "error");
     }
   }, [notify]);
 
@@ -95,8 +227,26 @@ export default function App() {
     try {
       const { user } = await api.me();
       setCurrentUser(user);
-      const [userList] = await Promise.all([api.users(), loadContracts(), loadNotifications()]);
-      setUsers(userList);
+      const [userResult, configResult] = await Promise.allSettled([
+        api.users(),
+        api.systemConfig(),
+        loadContracts(),
+        loadContractSummary(),
+        loadNotifications(),
+      ]);
+      if (userResult.status === "fulfilled") {
+        setUsers(userResult.value);
+      } else if (userResult.reason?.status !== 401) {
+        notify(
+          userResult.reason?.message || "用户列表暂时无法载入，请稍后刷新。",
+          "error",
+        );
+      }
+      if (configResult.status === "fulfilled") {
+        setServerConfig(configResult.value);
+      } else if (configResult.reason?.status !== 401) {
+        notify("系统配置暂时无法载入，将使用默认上传限制。", "error");
+      }
     } catch (err) {
       if (!(err instanceof ApiError) || err.status !== 401) {
         notify(err.message || "无法连接后端服务。", "error");
@@ -105,11 +255,142 @@ export default function App() {
     } finally {
       setBooting(false);
     }
-  }, [loadContracts, loadNotifications, notify]);
+  }, [loadContractSummary, loadContracts, loadNotifications, notify]);
+
+  const updateContractQuery = useCallback((patch) => {
+    const next = {
+      ...contractQuery,
+      ...patch,
+      page: patch.page || 1,
+    };
+    setContractQuery(next);
+    loadContracts(false, next);
+  }, [contractQuery, loadContracts]);
+
+  const changeContractPage = useCallback((page) => {
+    const next = { ...contractQuery, page };
+    setContractQuery(next);
+    loadContracts(false, next);
+  }, [contractQuery, loadContracts]);
 
   useEffect(() => {
     loadSession();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!currentUser) return undefined;
+    const handleUnauthorized = () => {
+      setLoginNotice("登录会话已失效，请重新登录。");
+      setCurrentUser(null);
+      setSelectedId(null);
+      setDetail(null);
+      setContracts([]);
+      setContractSummary(null);
+      setSessionsOpen(false);
+      setSessions([]);
+      setApprovalTemplates([]);
+      setApprovalTemplateContracts([]);
+      setSection("dashboard");
+      writeAppRoute("dashboard", null, { replace: true });
+    };
+    window.addEventListener("contract-review:unauthorized", handleUnauthorized);
+    return () => {
+      window.removeEventListener("contract-review:unauthorized", handleUnauthorized);
+    };
+  }, [currentUser]);
+
+  useEffect(() => {
+    if (!currentUser) return;
+    const restricted =
+      (["rules", "approval-templates", "evaluation"].includes(section) &&
+        currentUser.role !== ROLE_ADMIN) ||
+      (section === "audit" && !LEAD_ROLES.has(currentUser.role));
+    if (restricted) {
+      setSection("dashboard");
+      setSelectedId(null);
+      setDetail(null);
+      writeAppRoute("dashboard", null, { replace: true });
+    }
+  }, [currentUser, section]);
+
+  useEffect(() => {
+    if (!currentUser) return undefined;
+    const applyRoute = () => {
+      const route = readAppRoute();
+      setSection(route.section);
+      setSelectedId(route.contractId);
+      setDetail(null);
+      if (route.section === "dashboard" || route.section === "queue") {
+        const next = {
+          ...contractQuery,
+          q: "",
+          status:
+            route.section === "queue"
+              ? queueStatusForRole(currentUser.role)
+              : "",
+          risk_level: "",
+          page: 1,
+        };
+        setContractQuery(next);
+        loadContracts(false, next);
+        loadContractSummary();
+      }
+      if (route.section === "rules") loadRuleSets();
+      if (route.section === "approval-templates") loadApprovalTemplates();
+      if (route.section === "audit") loadAudit();
+      if (route.section === "evaluation") loadEvaluation();
+    };
+    window.addEventListener("popstate", applyRoute);
+    return () => window.removeEventListener("popstate", applyRoute);
+  }, [currentUser]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!currentUser) return;
+    const canAccessSection =
+      (!["rules", "approval-templates", "evaluation"].includes(section) ||
+        currentUser.role === ROLE_ADMIN) &&
+      (section !== "audit" || LEAD_ROLES.has(currentUser.role));
+    if (!canAccessSection) return;
+    if (section === "queue" && !contractQuery.status) {
+      const next = {
+        ...contractQuery,
+        status: queueStatusForRole(currentUser.role),
+        page: 1,
+      };
+      setContractQuery(next);
+      loadContracts(false, next);
+    }
+    if (section === "rules" && ruleSets.length === 0) loadRuleSets();
+    if (section === "approval-templates" && approvalTemplates.length === 0) {
+      loadApprovalTemplates();
+    }
+    if (section === "audit" && auditEvents.length === 0) loadAudit();
+    if (section === "evaluation" && evaluation === null) loadEvaluation();
+  }, [currentUser?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!currentUser) return undefined;
+    const source = new EventSource("/api/notifications/stream");
+    source.addEventListener("notifications", (event) => {
+      try {
+        const data = JSON.parse(event.data);
+        setNotifications((items) => {
+          const merged = [...data.items, ...items];
+          const deduped = new Map(merged.map((item) => [item.id, item]));
+          return [...deduped.values()]
+            .sort((left, right) => new Date(right.created_at) - new Date(left.created_at))
+            .slice(0, 80);
+        });
+        setUnreadCount(data.unread_count);
+      } catch {
+        loadNotifications();
+      }
+    });
+    source.onerror = () => {
+      loadNotifications();
+    };
+    return () => source.close();
+  }, [currentUser, loadNotifications]);
 
   useEffect(() => {
     if (!selectedId || !currentUser) {
@@ -146,7 +427,7 @@ export default function App() {
         const data = await api.contract(selectedId);
         if (!active) return;
         setDetail(data);
-        await loadContracts(true);
+        await Promise.all([loadContracts(true), loadContractSummary()]);
         if (!isProcessing(data)) {
           notify(
             data.processing_status === "FAILED"
@@ -162,8 +443,9 @@ export default function App() {
           setSelectedId(null);
           setDetail(null);
           setSection("dashboard");
+          writeAppRoute("dashboard", null, { replace: true });
           notify("合同解析失败，未完成版本已撤销，请重新上传。", "error");
-          await loadContracts(true);
+          await Promise.all([loadContracts(true), loadContractSummary()]);
         } else {
           notify(err.message, "error");
         }
@@ -173,35 +455,99 @@ export default function App() {
       active = false;
       window.clearInterval(timer);
     };
-  }, [selectedId, detail?.processing_status, loadContracts, notify]);
+  }, [selectedId, detail?.processing_status, loadContractSummary, loadContracts, notify]);
 
   useEffect(() => {
     if (!contracts.some(isProcessing)) return undefined;
     const timer = window.setInterval(() => {
       loadContracts(true);
+      loadContractSummary();
     }, 2500);
     return () => window.clearInterval(timer);
-  }, [contracts, loadContracts]);
+  }, [contracts, loadContractSummary, loadContracts]);
 
   async function login(email, password) {
     await api.login(email, password);
+    setLoginNotice("");
     await loadSession();
   }
 
   async function logout() {
     await api.logout();
+    setLoginNotice("");
     setCurrentUser(null);
     setContracts([]);
+    setContractSummary(null);
+    setContractQuery({
+      q: "",
+      status: "",
+      risk_level: "",
+      page: 1,
+      page_size: 20,
+    });
     setNotifications([]);
+    setApprovalTemplates([]);
+    setApprovalTemplateContracts([]);
     setDetail(null);
     setSection("dashboard");
+    writeAppRoute("dashboard", null, { replace: true });
   }
 
   async function changePassword(currentPassword, newPassword) {
     await api.changePassword(currentPassword, newPassword);
-    notify("密码已修改，请重新登录。");
+    setLoginNotice("密码已修改，请使用新密码重新登录。");
     setCurrentUser(null);
     setPasswordOpen(false);
+    writeAppRoute("dashboard", null, { replace: true });
+  }
+
+  async function requestPasswordReset(email) {
+    return api.forgotPassword(email);
+  }
+
+  async function resetPassword(token, newPassword) {
+    await api.resetPassword(token, newPassword);
+    setPasswordResetToken("");
+    setLoginNotice("密码已重置，请使用新密码重新登录。");
+    setForgotPasswordOpen(false);
+  }
+
+  async function loadSessions() {
+    setSessionsLoading(true);
+    try {
+      setSessions(await api.sessions());
+    } catch (err) {
+      notify(err.message, "error");
+    } finally {
+      setSessionsLoading(false);
+    }
+  }
+
+  async function openSessions() {
+    setSessionsOpen(true);
+    await loadSessions();
+  }
+
+  async function revokeSession(sessionId) {
+    const current = sessions.find((session) => session.id === sessionId)?.current;
+    await api.revokeSession(sessionId);
+    if (current) {
+      setSessionsOpen(false);
+      setSessions([]);
+      setCurrentUser(null);
+      setContracts([]);
+      setNotifications([]);
+      notify("当前设备会话已撤销，请重新登录。");
+      return;
+    }
+    await loadSessions();
+    notify("登录会话已撤销。");
+  }
+
+  async function revokeOtherSessions() {
+    const result = await api.revokeOtherSessions();
+    await loadSessions();
+    notify(`已撤销 ${result.count} 个其他会话。`);
   }
 
   async function loadRuleSets() {
@@ -212,6 +558,22 @@ export default function App() {
       notify(err.message, "error");
     } finally {
       setRuleSetsLoading(false);
+    }
+  }
+
+  async function loadApprovalTemplates() {
+    setApprovalTemplatesLoading(true);
+    try {
+      const [templates, contractPage] = await Promise.all([
+        api.approvalTemplates(),
+        api.searchContracts({ page: 1, page_size: 100 }),
+      ]);
+      setApprovalTemplates(templates);
+      setApprovalTemplateContracts(contractPage.items);
+    } catch (err) {
+      notify(err.message, "error");
+    } finally {
+      setApprovalTemplatesLoading(false);
     }
   }
 
@@ -238,15 +600,34 @@ export default function App() {
   }
 
   function navigate(nextSection) {
+    writeAppRoute(nextSection);
     setSection(nextSection);
     setSelectedId(null);
     setDetail(null);
+    if (nextSection === "dashboard" || nextSection === "queue") {
+      const status =
+        nextSection === "queue"
+          ? queueStatusForRole(currentUser.role)
+          : "";
+      const next = {
+        ...contractQuery,
+        q: "",
+        status,
+        risk_level: "",
+        page: 1,
+      };
+      setContractQuery(next);
+      loadContracts(false, next);
+      loadContractSummary();
+    }
     if (nextSection === "rules") loadRuleSets();
+    if (nextSection === "approval-templates") loadApprovalTemplates();
     if (nextSection === "audit") loadAudit();
     if (nextSection === "evaluation") loadEvaluation();
   }
 
   function openContract(id) {
+    writeAppRoute("contract", id);
     setSelectedId(id);
     setDetail(null);
     setSection("contract");
@@ -267,7 +648,7 @@ export default function App() {
     setDetail(created);
     setSelectedId(created.id);
     setSection("contract");
-    await loadContracts();
+    await Promise.all([loadContracts(), loadContractSummary()]);
     notify(
       created.processing_status === "COMPLETED"
         ? "合同已完成解析与规则审阅。"
@@ -278,7 +659,7 @@ export default function App() {
   async function uploadRevision(values) {
     const updated = await api.uploadVersion(detail.id, values);
     setDetail(updated);
-    await loadContracts();
+    await Promise.all([loadContracts(), loadContractSummary()]);
     notify(`已创建 v${updated.latest_version_no}，正在重新审阅。`);
   }
 
@@ -286,7 +667,12 @@ export default function App() {
     if (!selectedId) return;
     setDetailLoading(true);
     try {
-      const [data] = await Promise.all([api.contract(selectedId), loadContracts(), loadNotifications()]);
+      const [data] = await Promise.all([
+        api.contract(selectedId),
+        loadContracts(),
+        loadContractSummary(),
+        loadNotifications(),
+      ]);
       setDetail(data);
       notify("合同数据已刷新。");
     } catch (err) {
@@ -299,7 +685,7 @@ export default function App() {
   async function mutateDetail(action, message) {
     const updated = await action();
     setDetail(updated);
-    await Promise.all([loadContracts(), loadNotifications()]);
+    await Promise.all([loadContracts(), loadContractSummary(), loadNotifications()]);
     notify(message);
     return updated;
   }
@@ -329,6 +715,13 @@ export default function App() {
     return mutateDetail(
       () => api.remind(detail.id, message),
       "催办通知已发送。",
+    );
+  }
+
+  async function transferApproval(stepId, targetUserId, note) {
+    return mutateDetail(
+      () => api.transferApproval(detail.id, stepId, targetUserId, note),
+      "审批步骤已转交。",
     );
   }
 
@@ -405,11 +798,29 @@ export default function App() {
     return result;
   }
 
+  async function createApprovalTemplate(payload) {
+    const result = await api.createApprovalTemplate(payload);
+    await loadApprovalTemplates();
+    notify("审批模板已创建。");
+    return result;
+  }
+
+  async function updateApprovalTemplate(templateId, changes) {
+    const result = await api.updateApprovalTemplate(templateId, changes);
+    await loadApprovalTemplates();
+    notify("审批模板已更新。");
+    return result;
+  }
+
+  async function previewApprovalTemplate(payload) {
+    return api.previewApprovalTemplate(payload);
+  }
+
   async function runEvaluation() {
     const result = await api.runEvaluation();
     setEvaluation(result);
     notify(
-      result.status === "PASS" ? "60 份样例回归通过。" : "离线评测发现质量回归。",
+      result.status === "PASS" ? "200+ 份样例回归通过。" : "离线评测发现质量回归。",
       result.status === "PASS" ? "success" : "error",
     );
   }
@@ -417,15 +828,33 @@ export default function App() {
   if (booting) return <StartupScreen />;
   if (!currentUser) {
     return (
-      <LoginScreen
-        onLogin={login}
-        theme={theme}
-        onToggleTheme={() => setTheme((value) => (value === "dark" ? "light" : "dark"))}
-      />
+      <>
+        <LoginScreen
+          onLogin={login}
+          onForgotPassword={() => {
+            setPasswordResetToken("");
+            setForgotPasswordOpen(true);
+          }}
+          bootError={loginNotice}
+          theme={theme}
+          onToggleTheme={() => setTheme((value) => (value === "dark" ? "light" : "dark"))}
+        />
+        <ForgotPasswordDialog
+          open={forgotPasswordOpen}
+          onClose={() => {
+            setForgotPasswordOpen(false);
+            setPasswordResetToken("");
+          }}
+          initialToken={passwordResetToken}
+          onRequest={requestPasswordReset}
+          onReset={resetPassword}
+        />
+        <Toast toast={toast} onClose={() => setToast(null)} />
+      </>
     );
   }
 
-  const queueCount = queueContracts(contracts, currentUser).length;
+  const queueCount = contractSummary?.queue_count || 0;
 
   return (
     <div className="app-shell">
@@ -448,6 +877,7 @@ export default function App() {
           onToggleMenu={() => setMobileNavOpen(true)}
           onLogout={logout}
           onChangePassword={() => setPasswordOpen(true)}
+          onOpenSessions={openSessions}
           onNotificationRead={readNotification}
           onMarkAllNotificationsRead={readAllNotifications}
           onOpenContract={openContract}
@@ -458,11 +888,16 @@ export default function App() {
           {(section === "dashboard" || section === "queue") && (
             <Dashboard
               contracts={contracts}
+              summary={contractSummary}
+              queryState={contractQuery}
+              pagination={contractPage}
               loading={contractsLoading}
               queueMode={section === "queue"}
               currentUser={currentUser}
               onOpen={openContract}
               onUpload={openUpload}
+              onQueryChange={updateContractQuery}
+              onPageChange={changeContractPage}
             />
           )}
           {section === "contract" && (
@@ -479,13 +914,14 @@ export default function App() {
               onSubmitContract={submitContract}
               onDecision={decideContract}
               onAssign={assignContract}
+              onTransfer={transferApproval}
               onRemind={remindContract}
               onRiskUpdate={updateRisk}
               onExportReport={exportReport}
               onRetryProcessing={retryProcessing}
             />
           )}
-          {section === "rules" && currentUser.role === "admin" && (
+          {section === "rules" && currentUser.role === ROLE_ADMIN && (
             <RuleGovernancePanel
               ruleSets={ruleSets}
               contracts={contracts}
@@ -496,13 +932,24 @@ export default function App() {
               onPublish={publishRuleDraft}
             />
           )}
-          {section === "audit" && (currentUser.role === "admin" || currentUser.role === "legal_lead") && (
+          {section === "approval-templates" && currentUser.role === ROLE_ADMIN && (
+            <ApprovalTemplatesPanel
+              templates={approvalTemplates}
+              contracts={approvalTemplateContracts}
+              users={users}
+              loading={approvalTemplatesLoading}
+              onCreate={createApprovalTemplate}
+              onUpdate={updateApprovalTemplate}
+              onPreview={previewApprovalTemplate}
+            />
+          )}
+          {section === "audit" && LEAD_ROLES.has(currentUser.role) && (
             <AuditPanel events={auditEvents} loading={auditLoading} />
           )}
-          {section === "evaluation" && currentUser.role === "admin" && (
+          {section === "evaluation" && currentUser.role === ROLE_ADMIN && (
             <EvaluationPanel evaluation={evaluation} loading={evaluationLoading} onRun={runEvaluation} />
           )}
-          {!["dashboard", "queue", "contract", "rules", "audit", "evaluation"].includes(section) && (
+          {!["dashboard", "queue", "contract", "rules", "approval-templates", "audit", "evaluation"].includes(section) && (
             <EmptyState icon={AlertTriangle} title="页面不存在" />
           )}
         </div>
@@ -513,12 +960,32 @@ export default function App() {
         onClose={() => setUploadOpen(false)}
         mode={uploadMode}
         contract={detail}
+        maxUploadMb={serverConfig.max_upload_mb}
         onSubmit={uploadMode === "revision" ? uploadRevision : createContract}
       />
       <ChangePasswordDialog
         open={passwordOpen}
         onClose={() => setPasswordOpen(false)}
         onSubmit={changePassword}
+      />
+      <ForgotPasswordDialog
+        open={forgotPasswordOpen}
+        onClose={() => {
+          setForgotPasswordOpen(false);
+          setPasswordResetToken("");
+        }}
+        initialToken={passwordResetToken}
+        onRequest={requestPasswordReset}
+        onReset={resetPassword}
+      />
+      <SessionsDialog
+        open={sessionsOpen}
+        onClose={() => setSessionsOpen(false)}
+        sessions={sessions}
+        loading={sessionsLoading}
+        onRefresh={loadSessions}
+        onRevoke={revokeSession}
+        onRevokeOthers={revokeOtherSessions}
       />
       <Toast toast={toast} onClose={() => setToast(null)} />
     </div>

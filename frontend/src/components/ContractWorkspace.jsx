@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
-  ArrowRight,
   BellRing,
   CalendarClock,
   Check,
@@ -14,7 +13,6 @@ import {
   Download,
   FileDown,
   FileClock,
-  FileDiff,
   FileUp,
   GitCompareArrows,
   History,
@@ -33,7 +31,6 @@ import {
 import { api } from "../lib/api";
 import {
   DECISION_LABELS,
-  RISK_LABELS,
   RISK_STATUS_LABELS,
   STATUS_LABELS,
   formatAmount,
@@ -52,8 +49,19 @@ import {
   StatusBadge,
   TypeBadge,
   Modal,
+  SelectMenu,
 } from "./UI";
 import { CommentDialog, RiskDialog, decisionDialogCopy } from "./Dialogs";
+import { ApprovalsView } from "./ApprovalsView";
+import { CompareView } from "./CompareView";
+import {
+  LEAD_ROLES,
+  RISK_REVIEWER_ROLES,
+  ROLE_ADMIN,
+  ROLE_FINANCE,
+  ROLE_LEGAL,
+  ROLE_SUBMITTER,
+} from "../lib/roles";
 import { isProcessing } from "../lib/tasks";
 
 const TABS = [
@@ -69,11 +77,22 @@ const RISK_FILTERS = [
   { id: "HIGH", label: "高风险" },
 ];
 
-function fieldValue(field) {
+function fieldValue(field, currency = "CNY") {
   if (field.value == null || field.value === "") return "未识别";
-  if (field.key === "amount") return formatAmount(field.value, "CNY");
+  if (field.key === "amount") return formatAmount(field.value, currency);
   if (typeof field.value === "object") return JSON.stringify(field.value);
   return String(field.value);
+}
+
+function toDateTimeLocal(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (number) => String(number).padStart(2, "0");
+  return [
+    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`,
+    `${pad(date.getHours())}:${pad(date.getMinutes())}`,
+  ].join("T");
 }
 
 function HighlightedText({ text, quote }) {
@@ -104,185 +123,6 @@ function MiniStat({ label, value, icon: Icon }) {
   );
 }
 
-function CompareView({ contract, userId }) {
-  const [comparison, setComparison] = useState(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
-
-  useEffect(() => {
-    let active = true;
-    async function load() {
-      if (contract.versions.length < 2) {
-        setComparison(null);
-        return;
-      }
-      setLoading(true);
-      setError("");
-      try {
-        const data = await api.compare(userId, contract.id, contract.latest_version_no);
-        if (active) setComparison(data);
-      } catch (err) {
-        if (active) setError(err.message);
-      } finally {
-        if (active) setLoading(false);
-      }
-    }
-    load();
-    return () => {
-      active = false;
-    };
-  }, [contract.id, contract.latest_version_no, contract.versions.length, userId]);
-
-  if (contract.versions.length < 2) {
-    return (
-      <EmptyState
-        icon={FileDiff}
-        title="尚无历史版本"
-        description="上传修订版本后，可查看字段、条款和风险变化。"
-      />
-    );
-  }
-  if (loading) return <LoadingBlock label="正在计算版本差异" />;
-  if (error) return <EmptyState icon={AlertTriangle} title="版本对比失败" description={error} />;
-  if (!comparison) return null;
-
-  return (
-    <div className="compare-view page-enter">
-      <div className="compare-summary">
-        <div className="compare-version-pair">
-          <span>v{comparison.from_version}</span>
-          <ArrowRight size={17} />
-          <strong>v{comparison.to_version}</strong>
-        </div>
-        <div className="compare-counts">
-          <span><b>{comparison.summary.field_changes}</b> 字段变化</span>
-          <span><b>{comparison.summary.clause_modified}</b> 条款修改</span>
-          <span className="resolved"><b>{comparison.summary.risk_resolved}</b> 风险解除</span>
-          <span className="added"><b>{comparison.summary.risk_added}</b> 新增风险</span>
-        </div>
-      </div>
-
-      <section className="compare-section">
-        <div className="section-heading">
-          <div>
-            <span className="eyebrow">FIELD DELTA</span>
-            <h2>字段变化</h2>
-          </div>
-          <span className="section-count">{comparison.fields.length}</span>
-        </div>
-        {comparison.fields.length === 0 ? (
-          <p className="muted-copy">结构化字段没有变化。</p>
-        ) : (
-          <div className="delta-table">
-            {comparison.fields.map((field) => (
-              <div className="delta-row" key={field.key}>
-                <strong>{field.label}</strong>
-                <span className="delta-from">{field.from}</span>
-                <ArrowRight size={14} />
-                <span className="delta-to">{field.to}</span>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
-
-      <section className="compare-section">
-        <div className="section-heading">
-          <div>
-            <span className="eyebrow">RISK DELTA</span>
-            <h2>风险变化</h2>
-          </div>
-          <span className="section-count">
-            {comparison.risks.added.length + comparison.risks.resolved.length + comparison.risks.changed.length}
-          </span>
-        </div>
-        <div className="risk-delta-grid">
-          {comparison.risks.resolved.length > 0 && (
-            <div className="delta-group resolved">
-              <h3><CheckCircle2 size={16} />已解除</h3>
-              {comparison.risks.resolved.map((risk) => (
-                <p key={risk.rule_code}><strong>{risk.title}</strong><span>{risk.rule_code}</span></p>
-              ))}
-            </div>
-          )}
-          {comparison.risks.added.length > 0 && (
-            <div className="delta-group added">
-              <h3><AlertTriangle size={16} />新增风险</h3>
-              {comparison.risks.added.map((risk) => (
-                <p key={risk.rule_code}><strong>{risk.title}</strong><span>{risk.rule_code}</span></p>
-              ))}
-            </div>
-          )}
-          {comparison.risks.changed.length > 0 && (
-            <div className="delta-group changed">
-              <h3><CircleDot size={16} />状态变化</h3>
-              {comparison.risks.changed.map((risk) => (
-                <p key={risk.rule_code}>
-                  <strong>{risk.title}</strong>
-                  <span>{risk.from_status} → {risk.to_status}</span>
-                </p>
-              ))}
-            </div>
-          )}
-          {comparison.risks.added.length + comparison.risks.resolved.length + comparison.risks.changed.length === 0 && (
-            <p className="muted-copy">风险集合没有变化。</p>
-          )}
-        </div>
-      </section>
-
-      <section className="compare-section">
-        <div className="section-heading">
-          <div>
-            <span className="eyebrow">CLAUSE DELTA</span>
-            <h2>条款差异</h2>
-          </div>
-          <span className="section-count">
-            {comparison.clauses.added.length +
-              comparison.clauses.removed.length +
-              comparison.clauses.modified.length}
-          </span>
-        </div>
-        <div className="clause-deltas">
-          {[
-            ...comparison.clauses.removed.map((item) => ({ ...item, type: "removed" })),
-            ...comparison.clauses.modified.map((item) => ({ ...item, type: "modified" })),
-            ...comparison.clauses.added.map((item) => ({ ...item, type: "added" })),
-          ].map((clause, index) => (
-            <article className={`clause-delta clause-${clause.type}`} key={`${clause.type}-${clause.id}-${index}`}>
-              <span className="clause-kind">
-                {clause.type === "added" ? "新增" : clause.type === "removed" ? "删除" : "修改"}
-              </span>
-              <div>
-                <strong>{clause.title}</strong>
-                <small>第 {clause.page} 页</small>
-                <p>{clause.new_preview || clause.preview || clause.old_preview}</p>
-              </div>
-            </article>
-          ))}
-          {comparison.full_diff && (
-            <details className="raw-diff">
-              <summary>查看逐行文本差异</summary>
-              <pre>
-                {comparison.full_diff.split("\n").map((line, index) => (
-                  <span
-                    key={`${index}-${line.slice(0, 8)}`}
-                    className={
-                      line.startsWith("+") ? "diff-add" : line.startsWith("-") ? "diff-remove" : line.startsWith("@@") ? "diff-hunk" : ""
-                    }
-                  >
-                    {line || " "}
-                    {"\n"}
-                  </span>
-                ))}
-              </pre>
-            </details>
-          )}
-        </div>
-      </section>
-    </div>
-  );
-}
-
 function ReviewView({
   contract,
   risk,
@@ -308,7 +148,7 @@ function ReviewView({
   }, [riskFilter, risks]);
 
   const passing = rules.filter((item) => item.status === "PASS").length;
-  const canReview = currentUser.role === "legal" || currentUser.role === "admin";
+  const canReview = RISK_REVIEWER_ROLES.has(currentUser.role);
   const pageCount = version.page_count || 1;
 
   function selectRisk(item) {
@@ -508,7 +348,7 @@ function ReviewView({
                 {field.label}
                 {field.page && <small>P{field.page}</small>}
               </span>
-              <strong>{fieldValue(field)}</strong>
+              <strong>{fieldValue(field, contract.currency)}</strong>
               <Confidence value={field.confidence} />
             </button>
           ))}
@@ -518,77 +358,6 @@ function ReviewView({
           <p>字段和风险均保留页码与原文证据，供人工复核。</p>
         </div>
       </aside>
-    </div>
-  );
-}
-
-function ApprovalsView({ contract }) {
-  return (
-    <div className="approval-view page-enter">
-      {contract.approval_steps?.length > 0 && (
-        <section className="approval-progress">
-          <div className="section-heading">
-            <div>
-              <span className="eyebrow">APPROVAL ROUTE</span>
-              <h2>审批流程</h2>
-            </div>
-            <span className="section-count">{contract.approval_round}</span>
-          </div>
-          {Object.entries(
-            contract.approval_steps.reduce((groups, step) => {
-              (groups[step.round_no] ||= []).push(step);
-              return groups;
-            }, {}),
-          )
-            .sort(([left], [right]) => Number(right) - Number(left))
-            .map(([round, steps]) => (
-              <div className="approval-round" key={round}>
-                <div className="approval-round-label">第 {round} 轮</div>
-                <div className="approval-step-row">
-                  {steps.map((step, index) => (
-                    <div className={`approval-step step-${step.status.toLowerCase()}`} key={step.id}>
-                      <span className="step-number">{index + 1}</span>
-                      <span>
-                        <strong>{step.role_required === "legal" ? "法务审批" : step.role_required === "finance" ? "财务审批" : "法务主管审批"}</strong>
-                        <small>{step.assignee?.name || "待分配"} · {step.status === "PENDING" ? "处理中" : step.status === "COMPLETED" ? DECISION_LABELS[step.decision] : step.status === "WAITING" ? "等待前序" : "已取消"}</small>
-                        {step.due_at && <small><CalendarClock size={11} /> 截止 {formatDate(step.due_at, true)}</small>}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            ))}
-        </section>
-      )}
-      {!contract.approvals.length ? (
-        <EmptyState
-          icon={MessageSquareText}
-          title="尚无审批记录"
-          description="提交审批并完成人工决策后，审批意见会保留在这里。"
-        />
-      ) : contract.approvals.map((approval) => {
-        const approved = approval.decision === "APPROVED";
-        const returned = approval.decision === "RETURNED";
-        return (
-          <article className={`approval-record ${approved ? "approved" : returned ? "returned" : "rejected"}`} key={approval.id}>
-            <span className="approval-icon">
-              {approved ? <CheckCircle2 size={20} /> : returned ? <RotateCcw size={20} /> : <XCircle size={20} />}
-            </span>
-            <div className="approval-copy">
-              <header>
-                <div>
-                  <Avatar user={approval.reviewer} size="sm" />
-                  <strong>{approval.reviewer?.name}</strong>
-                  <span>{DECISION_LABELS[approval.decision]}</span>
-                  <span>第 {approval.round_no} 轮</span>
-                </div>
-                <time>{formatDate(approval.created_at, true)}</time>
-              </header>
-              <p>{approval.comment}</p>
-            </div>
-          </article>
-        );
-      })}
     </div>
   );
 }
@@ -629,6 +398,11 @@ function SubmitApprovalDialog({ open, onClose, legalUsers, onSubmit }) {
   const [dueAt, setDueAt] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const legalOptions = legalUsers.map((user) => ({
+    value: user.id,
+    label: user.name,
+    hint: user.title,
+  }));
 
   useEffect(() => {
     if (!open) return;
@@ -659,12 +433,16 @@ function SubmitApprovalDialog({ open, onClose, legalUsers, onSubmit }) {
     <Modal open={open} onClose={busy ? () => {} : onClose} title="提交人工审批" eyebrow="HUMAN REVIEW ROUTE">
       <form className="dialog-form" onSubmit={submit}>
         <p className="dialog-description">系统将根据合同类型、金额和风险等级生成审批步骤。提交人不能审批自己的合同。</p>
-        <label className="form-field">
+        <div className="form-field">
           <span>负责法务</span>
-          <select value={assignedLegalId} onChange={(event) => setAssignedLegalId(event.target.value)}>
-            {legalUsers.map((user) => <option key={user.id} value={user.id}>{user.name} · {user.title}</option>)}
-          </select>
-        </label>
+          <SelectMenu
+            value={assignedLegalId}
+            onChange={setAssignedLegalId}
+            options={legalOptions}
+            placeholder="暂无可选法务"
+            ariaLabel="负责法务"
+          />
+        </div>
         <label className="form-field">
           <span>审批截止时间</span>
           <input type="datetime-local" value={dueAt} onChange={(event) => setDueAt(event.target.value)} />
@@ -689,14 +467,19 @@ function SubmitApprovalDialog({ open, onClose, legalUsers, onSubmit }) {
 
 function AssignmentDialog({ open, onClose, legalUsers, initialId, initialDue, onSubmit }) {
   const [legalId, setLegalId] = useState(initialId || "");
-  const [dueAt, setDueAt] = useState(initialDue ? new Date(initialDue).toISOString().slice(0, 16) : "");
+  const [dueAt, setDueAt] = useState(() => toDateTimeLocal(initialDue));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const legalOptions = legalUsers.map((user) => ({
+    value: user.id,
+    label: user.name,
+    hint: user.title,
+  }));
 
   useEffect(() => {
     if (!open) return;
     setLegalId(initialId || legalUsers[0]?.id || "");
-    setDueAt(initialDue ? new Date(initialDue).toISOString().slice(0, 16) : "");
+    setDueAt(toDateTimeLocal(initialDue));
     setError("");
   }, [open, initialId, initialDue, legalUsers]);
 
@@ -717,12 +500,16 @@ function AssignmentDialog({ open, onClose, legalUsers, initialId, initialDue, on
   return (
     <Modal open={open} onClose={busy ? () => {} : onClose} title="指派法务与截止时间" eyebrow="LEGAL ASSIGNMENT">
       <form className="dialog-form" onSubmit={submit}>
-        <label className="form-field">
+        <div className="form-field">
           <span>负责法务</span>
-          <select value={legalId} onChange={(event) => setLegalId(event.target.value)}>
-            {legalUsers.map((user) => <option key={user.id} value={user.id}>{user.name} · {user.title}</option>)}
-          </select>
-        </label>
+          <SelectMenu
+            value={legalId}
+            onChange={setLegalId}
+            options={legalOptions}
+            placeholder="暂无可选法务"
+            ariaLabel="负责法务"
+          />
+        </div>
         <label className="form-field">
           <span>审批截止时间</span>
           <input type="datetime-local" value={dueAt} onChange={(event) => setDueAt(event.target.value)} />
@@ -753,6 +540,7 @@ export default function ContractWorkspace({
   onSubmitContract,
   onDecision,
   onAssign,
+  onTransfer,
   onRemind,
   onRiskUpdate,
   onExportReport,
@@ -791,7 +579,8 @@ export default function ContractWorkspace({
 
   const isOwner = contract.owner?.id === currentUser.id;
   const canUpload =
-    (currentUser.role === "admin" || (currentUser.role === "submitter" && isOwner)) &&
+    (currentUser.role === ROLE_ADMIN
+      || (currentUser.role === ROLE_SUBMITTER && isOwner)) &&
     ["DRAFT", "CHANGES_REQUESTED", "REJECTED", "APPROVED"].includes(contract.status) &&
     !isProcessing(contract);
   const canSubmit =
@@ -802,14 +591,16 @@ export default function ContractWorkspace({
   const canDecide =
     contract.status === "PENDING_REVIEW" &&
     currentStep?.status === "PENDING" &&
-    (currentUser.role === "admin" ||
+    (currentUser.role === ROLE_ADMIN ||
       (currentUser.role === currentStep.role_required &&
         (!currentStep.assignee || currentStep.assignee.id === currentUser.id)));
-  const canAssign = ["legal_lead", "admin"].includes(currentUser.role);
+  const canAssign = LEAD_ROLES.has(currentUser.role);
   const canRemind = canAssign && contract.status === "PENDING_REVIEW";
   const currentVersion = contract.current_version;
   const decisionCopy = dialog?.type === "decision" ? decisionDialogCopy(dialog.decision) : null;
-  const legalUsers = users.filter((user) => user.role === "legal" && user.is_active !== false);
+  const legalUsers = users.filter(
+    (user) => user.role === ROLE_LEGAL && user.is_active !== false,
+  );
   const failedJob = contract.processing_jobs?.find((job) => job.status === "FAILED");
   const processing = isProcessing(contract);
 
@@ -906,7 +697,7 @@ export default function ContractWorkspace({
         <section className="decision-deck">
           <div>
             <span className="eyebrow">HUMAN DECISION REQUIRED</span>
-            <strong>当前步骤：{currentStep?.role_required === "legal" ? "法务审批" : currentStep?.role_required === "finance" ? "财务审批" : "法务主管审批"}</strong>
+            <strong>当前步骤：{currentStep?.role_required === ROLE_LEGAL ? "法务审批" : currentStep?.role_required === ROLE_FINANCE ? "财务审批" : "法务主管审批"}</strong>
             <p>{currentStep?.assignee?.name || "待分配"} · 第 {currentStep?.round_no} 轮第 {currentStep?.step_no} 步。系统结论仅用于辅助判断。</p>
           </div>
           <div className="decision-actions">
@@ -970,8 +761,15 @@ export default function ContractWorkspace({
             onRiskUpdate={openRiskDialog}
           />
         )}
-        {tab === "compare" && <CompareView contract={contract} userId={currentUser.id} />}
-        {tab === "approvals" && <ApprovalsView contract={contract} />}
+        {tab === "compare" && <CompareView contract={contract} />}
+        {tab === "approvals" && (
+          <ApprovalsView
+            contract={contract}
+            currentUser={currentUser}
+            users={users}
+            onTransfer={onTransfer}
+          />
+        )}
         {tab === "audit" && <AuditView contract={contract} />}
       </div>
 

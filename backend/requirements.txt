@@ -11,4 +11,7 @@ reportlab==4.2.5
 rapidocr_onnxruntime==1.2.3
 redis==5.2.1
 rq==2.1.0
+PyJWT[crypto]==2.10.1
+python3-saml==1.16.0
+httpx==0.28.1
 

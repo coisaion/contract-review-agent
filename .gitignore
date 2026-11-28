@@ -3,6 +3,7 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .pytest-tmp/
+.pytest-tmp-*/
 .coverage
 htmlcov/
 
@@ -18,4 +19,6 @@ Thumbs.db
 playwright-report/
 test-results/
 screenshots/
+backend/evaluation/real-redacted-approved.json
+backend/evaluation/real-redacted/authorized/
 

@@ -14,7 +14,15 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.application.audit import record_audit
 from app.application.approval_service import ApprovalService
+from app.auth.permissions import can_view_contract
 from app.config import Settings
+from app.constants import (
+    REVIEWER_ROLES,
+    ROLE_ADMIN,
+    ROLE_LEGAL,
+    ROLE_LEGAL_LEAD,
+    ROLE_SUBMITTER,
+)
 from app.models import (
     Approval,
     ApprovalStep,
@@ -22,12 +30,12 @@ from app.models import (
     ContractVersion,
     ProcessingJob,
     RiskFinding,
-    Rule,
     User,
     utc_now,
 )
 from app.parsers.document_parser import DocumentParseError, parse_document
 from app.services.rule_sets import RuleSetService
+from app.services.metrics import metrics
 from app.tools.storage import UploadValidationError, store_upload
 from app.workflow.review_agent import ReviewAgent
 
@@ -38,8 +46,30 @@ class ContractService:
         self.settings = settings
         self.agent = ReviewAgent()
 
-    def _rules(self) -> list[Rule]:
-        return list(self.db.scalars(select(Rule).order_by(Rule.sort_order)))
+    @staticmethod
+    def _record_finding_metrics(contract_type: str, findings: list[dict]) -> None:
+        for finding in findings:
+            metrics.increment(
+                "contract_review_rule_findings_total",
+                {
+                    "contract_type": contract_type,
+                    "severity": finding.get("severity", "UNKNOWN"),
+                },
+            )
+
+    @staticmethod
+    def _build_search_text(
+        *,
+        title: str,
+        counterparty: str | None,
+        contract_type: str,
+        full_text: str,
+    ) -> str:
+        return "\n".join(
+            item
+            for item in (title, counterparty or "", contract_type, full_text)
+            if item
+        )
 
     def _load_contract(self, contract_id: str, *, for_update: bool = False) -> Contract:
         statement = (
@@ -49,12 +79,22 @@ class ContractService:
                 selectinload(Contract.versions).selectinload(ContractVersion.risks),
                 selectinload(Contract.approvals).selectinload(Approval.reviewer),
                 selectinload(Contract.approval_steps).selectinload(ApprovalStep.assignee),
+                selectinload(Contract.approval_steps).selectinload(
+                    ApprovalStep.delegated_from
+                ),
+                selectinload(Contract.approval_steps).selectinload(
+                    ApprovalStep.escalated_from
+                ),
+                selectinload(Contract.approval_steps).selectinload(
+                    ApprovalStep.escalation_user
+                ),
                 selectinload(Contract.audit_events),
                 selectinload(Contract.processing_jobs),
                 selectinload(Contract.notifications),
                 selectinload(Contract.owner),
                 selectinload(Contract.legal_owner),
                 selectinload(Contract.assigned_legal),
+                selectinload(Contract.approval_template),
             )
             .execution_options(populate_existing=True)
         )
@@ -66,12 +106,16 @@ class ContractService:
         return contract
 
     def _require_upload_role(self, actor: User) -> None:
-        if actor.role not in {"submitter", "admin"}:
+        if actor.role not in {ROLE_SUBMITTER, ROLE_ADMIN}:
             raise HTTPException(status_code=403, detail="当前角色无上传权限")
 
     def _require_reviewer(self, actor: User) -> None:
-        if actor.role not in {"legal", "legal_lead", "finance", "admin"}:
+        if actor.role not in REVIEWER_ROLES:
             raise HTTPException(status_code=403, detail="当前角色无法执行审批操作")
+
+    def _require_risk_reviewer(self, actor: User) -> None:
+        if actor.role not in {ROLE_LEGAL, ROLE_LEGAL_LEAD, ROLE_ADMIN}:
+            raise HTTPException(status_code=403, detail="当前角色无风险处置权限")
 
     def _parse_or_400(
         self,
@@ -80,6 +124,7 @@ class ContractService:
         mime_type: str,
         *,
         deadline: float | None = None,
+        document_id: str | None = None,
     ):
         try:
             return parse_document(
@@ -93,6 +138,9 @@ class ContractService:
                 max_docx_uncompressed_mb=self.settings.max_docx_uncompressed_mb,
                 max_docx_members=self.settings.max_docx_members,
                 deadline=deadline,
+                ocr_timeout_seconds=self.settings.ocr_timeout_seconds,
+                ocr_worker_concurrency=self.settings.ocr_worker_concurrency,
+                document_id=document_id,
             )
         except DocumentParseError as exc:
             path.unlink(missing_ok=True)
@@ -200,6 +248,7 @@ class ContractService:
                 version.filename,
                 version.mime_type,
                 deadline=deadline,
+                document_id=version.id,
             )
             if document.parse_mode in {"PDF_OCR", "PDF_MIXED"}:
                 job.status = "OCR"
@@ -227,6 +276,7 @@ class ContractService:
                 title=title,
                 contract_type_hint=contract_type,
             )
+            self._record_finding_metrics(analysis.contract_type, analysis.findings)
             self._ensure_task_deadline(path, deadline)
             previous = max(
                 (
@@ -259,6 +309,12 @@ class ContractService:
             contract.amount = analysis.meta.get("amount")
             contract.currency = analysis.meta.get("currency")
             contract.risk_level = analysis.risk_level
+            contract.search_text = self._build_search_text(
+                title=contract.title,
+                counterparty=contract.counterparty,
+                contract_type=contract.contract_type,
+                full_text=document.full_text,
+            )
             if is_latest_version:
                 contract.processing_status = "COMPLETED"
                 if contract.status == "PROCESSING":
@@ -429,6 +485,7 @@ class ContractService:
             owner_id=actor.id,
             latest_version_no=1,
             page_count=0,
+            search_text=display_title,
         )
         version = ContractVersion(
             id=f"ver_{uuid.uuid4().hex[:12]}",
@@ -568,7 +625,7 @@ class ContractService:
         return self._load_contract(contract.id), job
 
     def _ensure_version_upload_allowed(self, contract: Contract, actor: User) -> None:
-        if actor.role != "admin" and actor.id != contract.owner_id:
+        if actor.role != ROLE_ADMIN and actor.id != contract.owner_id:
             raise HTTPException(status_code=403, detail="仅提交人或管理员可上传修订版本")
         if contract.status == "PENDING_REVIEW":
             raise HTTPException(
@@ -598,196 +655,6 @@ class ContractService:
     def preflight_version_upload(self, contract_id: str, actor: User) -> None:
         contract = self._load_contract(contract_id)
         self._ensure_version_upload_allowed(contract, actor)
-
-    def create_contract(
-        self,
-        *,
-        actor: User,
-        content: bytes,
-        filename: str,
-        mime_type: str | None,
-        title: str,
-        contract_type_hint: str = "auto",
-    ) -> Contract:
-        self._require_upload_role(actor)
-        contract_id = f"ctr_{uuid.uuid4().hex[:12]}"
-        try:
-            stored = store_upload(
-                content=content,
-                filename=filename,
-                mime_type=mime_type,
-                root=self.settings.data_dir / "uploads",
-                contract_id=contract_id,
-                version_no=1,
-                max_upload_mb=self.settings.max_upload_mb,
-            )
-        except UploadValidationError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-        document = self._parse_or_400(stored.path, stored.original_filename, stored.mime_type)
-        display_title = title.strip() or Path(stored.original_filename).stem
-        analysis = self.agent.analyze(
-            document,
-            self._rules(),
-            title=display_title,
-            contract_type_hint=contract_type_hint,
-        )
-        rule_version = RuleSetService(self.db).published_version(analysis.contract_type)
-
-        contract = Contract(
-            id=contract_id,
-            title=display_title[:240],
-            contract_type=analysis.contract_type,
-            counterparty=analysis.meta.get("counterparty"),
-            amount=analysis.meta.get("amount"),
-            currency=analysis.meta.get("currency"),
-            status="DRAFT",
-            processing_status="COMPLETED",
-            risk_level=analysis.risk_level,
-            owner_id=actor.id,
-            latest_version_no=1,
-            page_count=document.page_count,
-        )
-        version = ContractVersion(
-            id=f"ver_{uuid.uuid4().hex[:12]}",
-            contract_id=contract_id,
-            version_no=1,
-            filename=stored.original_filename,
-            mime_type=document.mime_type,
-            size_bytes=stored.size_bytes,
-            sha256=stored.sha256,
-            storage_path=str(stored.path),
-            parse_mode=document.parse_mode,
-            page_count=document.page_count,
-            full_text=document.full_text,
-            pages=document.pages,
-            clauses=document.clauses,
-            extracted_fields=analysis.fields,
-            rule_results=analysis.rule_results,
-            rule_set_version_id=rule_version.id,
-            parse_warnings=document.warnings or [],
-            ocr_confidence=document.ocr_confidence,
-            ocr_page_count=document.ocr_page_count,
-            risk_score=analysis.risk_score,
-            created_by=actor.id,
-        )
-        contract.versions.append(version)
-        self._persist_risks(version, analysis.findings)
-        self.db.add(contract)
-        record_audit(
-            self.db,
-            actor_id=actor.id,
-            contract_id=contract_id,
-            action="CONTRACT_UPLOADED",
-            summary=f"上传合同《{display_title}》并完成规则审阅",
-            detail={
-                "version_no": 1,
-                "filename": stored.original_filename,
-                "contract_type": analysis.contract_type,
-                "risk_score": analysis.risk_score,
-                "risk_level": analysis.risk_level,
-                "finding_count": len(analysis.findings),
-            },
-        )
-        self.db.commit()
-        return self._load_contract(contract_id)
-
-    def add_version(
-        self,
-        *,
-        contract_id: str,
-        actor: User,
-        content: bytes,
-        filename: str,
-        mime_type: str | None,
-        title: str | None = None,
-        contract_type_hint: str = "auto",
-    ) -> Contract:
-        contract = self._load_contract(contract_id)
-        if actor.role != "admin" and actor.id != contract.owner_id:
-            raise HTTPException(status_code=403, detail="仅提交人或管理员可上传修订版本")
-        next_version = contract.latest_version_no + 1
-        try:
-            stored = store_upload(
-                content=content,
-                filename=filename,
-                mime_type=mime_type,
-                root=self.settings.data_dir / "uploads",
-                contract_id=contract.id,
-                version_no=next_version,
-                max_upload_mb=self.settings.max_upload_mb,
-            )
-        except UploadValidationError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-        document = self._parse_or_400(stored.path, stored.original_filename, stored.mime_type)
-        analysis = self.agent.analyze(
-            document,
-            self._rules(),
-            title=title or contract.title,
-            contract_type_hint=contract_type_hint,
-        )
-        rule_version = RuleSetService(self.db).published_version(analysis.contract_type)
-        version = ContractVersion(
-            id=f"ver_{uuid.uuid4().hex[:12]}",
-            contract_id=contract.id,
-            version_no=next_version,
-            filename=stored.original_filename,
-            mime_type=document.mime_type,
-            size_bytes=stored.size_bytes,
-            sha256=stored.sha256,
-            storage_path=str(stored.path),
-            parse_mode=document.parse_mode,
-            page_count=document.page_count,
-            full_text=document.full_text,
-            pages=document.pages,
-            clauses=document.clauses,
-            extracted_fields=analysis.fields,
-            rule_results=analysis.rule_results,
-            rule_set_version_id=rule_version.id,
-            parse_warnings=document.warnings or [],
-            ocr_confidence=document.ocr_confidence,
-            ocr_page_count=document.ocr_page_count,
-            risk_score=analysis.risk_score,
-            created_by=actor.id,
-        )
-        previous = max(
-            (
-                item
-                for item in contract.versions
-                if item.version_no < next_version and item.full_text
-            ),
-            key=lambda item: item.version_no,
-            default=None,
-        )
-        self._persist_risks(version, analysis.findings, previous)
-        contract.versions.append(version)
-        contract.latest_version_no = next_version
-        contract.page_count = document.page_count
-        contract.contract_type = analysis.contract_type
-        contract.counterparty = analysis.meta.get("counterparty")
-        contract.amount = analysis.meta.get("amount")
-        contract.currency = analysis.meta.get("currency")
-        contract.risk_level = analysis.risk_level
-        contract.status = "DRAFT"
-        contract.processing_status = "COMPLETED"
-        if title:
-            contract.title = re.sub(r"\s+", " ", title).strip()[:240]
-        record_audit(
-            self.db,
-            actor_id=actor.id,
-            contract_id=contract.id,
-            action="VERSION_UPLOADED",
-            summary=f"上传修订版本 v{next_version}，重新执行规则审阅",
-            detail={
-                "version_no": next_version,
-                "filename": stored.original_filename,
-                "risk_score": analysis.risk_score,
-                "finding_count": len(analysis.findings),
-            },
-        )
-        self.db.commit()
-        return self._load_contract(contract.id)
 
     def submit_for_review(
         self,
@@ -839,6 +706,24 @@ class ContractService:
         )
         return self._load_contract(contract.id)
 
+    def transfer(
+        self,
+        contract_id: str,
+        step_id: str,
+        actor: User,
+        target_user_id: str,
+        note: str,
+    ) -> Contract:
+        contract = self._load_contract(contract_id, for_update=True)
+        ApprovalService(self.db).transfer(
+            contract=contract,
+            actor=actor,
+            step_id=step_id,
+            target_user_id=target_user_id,
+            note=note,
+        )
+        return self._load_contract(contract.id)
+
     def remind(self, contract_id: str, actor: User, message: str) -> Contract:
         contract = self._load_contract(contract_id)
         ApprovalService(self.db).remind(contract=contract, actor=actor, message=message)
@@ -852,8 +737,10 @@ class ContractService:
         status: str,
         note: str,
     ) -> Contract:
-        self._require_reviewer(actor)
+        self._require_risk_reviewer(actor)
         contract = self._load_contract(contract_id, for_update=True)
+        if not can_view_contract(actor, contract):
+            raise HTTPException(status_code=403, detail="无权修改该合同的风险处置")
         if contract.status in {"APPROVED", "REJECTED"}:
             raise HTTPException(
                 status_code=409,
@@ -891,6 +778,16 @@ class ContractService:
         )
         self.db.commit()
         return self._load_contract(contract.id)
+
+    def mark_enqueue_failed(self, job_id: str, error: str) -> None:
+        job = self._load_job(job_id)
+        job.status = "FAILED"
+        job.error = error[:1000]
+        job.progress = 0
+        job.completed_at = utc_now()
+        if job.version.version_no == job.contract.latest_version_no:
+            job.contract.processing_status = "FAILED"
+        self.db.commit()
 
     def get_contract(self, contract_id: str) -> Contract:
         return self._load_contract(contract_id)

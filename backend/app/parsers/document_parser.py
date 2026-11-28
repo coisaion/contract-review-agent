@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import math
 import re
+import tempfile
 import time
 import zipfile
 from dataclasses import dataclass
@@ -13,8 +13,8 @@ from docx import Document
 from app.parsers.ocr import (
     OcrError,
     OcrTimeoutError,
-    ocr_image_bytes,
-    ocr_image_bytes_hard_timeout,
+    configure_ocr_concurrency,
+    ocr_pdf_pages,
 )
 
 
@@ -68,17 +68,6 @@ def _page_for_offset(pages: list[dict], offset: int) -> int:
             return int(page["page"])
         current = next_offset
     return int(pages[-1]["page"]) if pages else 1
-
-
-def _page_for_text(pages: list[dict], text: str) -> int:
-    needle = re.sub(r"\s+", "", text)[:80]
-    if not needle:
-        return 1
-    for page in pages:
-        haystack = re.sub(r"\s+", "", page["text"])
-        if needle in haystack:
-            return int(page["page"])
-    return 1
 
 
 def _split_long_paragraph(text: str, limit: int = DOCX_PAGE_CHAR_LIMIT) -> list[str]:
@@ -174,13 +163,13 @@ def _extract_pdf(
     min_chars: int = 20,
     max_pages: int = 300,
     max_ocr_pages: int = 100,
+    ocr_timeout_seconds: float = 180.0,
     deadline: float | None = None,
+    document_id: str | None = None,
 ) -> tuple[list[dict], str, float | None, int, list[str]]:
     pages: list[dict] = []
+    ocr_page_numbers: list[int] = []
     warnings: list[str] = []
-    ocr_scores: list[float] = []
-    ocr_page_count = 0
-    ocr_attempted_pages = 0
     try:
         document = fitz.open(path)
     except Exception as exc:  # pragma: no cover - library-specific errors
@@ -194,49 +183,69 @@ def _extract_pdf(
         for index, page in enumerate(document, start=1):
             _check_deadline(deadline)
             text = _normalise_text(page.get_text("text"))
-            ocr_confidence = None
-            ocr_applied = False
             if len(text) < min_chars and ocr_enabled:
-                if ocr_attempted_pages >= max_ocr_pages:
-                    raise DocumentParseError(
-                        f"需 OCR 的页数超过安全上限（{max_ocr_pages} 页）"
-                    )
-                ocr_attempted_pages += 1
-                try:
-                    pixmap = page.get_pixmap(matrix=fitz.Matrix(2.2, 2.2), alpha=False)
-                    image_bytes = pixmap.tobytes("png")
-                    if deadline is None:
-                        result = ocr_image_bytes(image_bytes)
-                    else:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise OcrTimeoutError("OCR 单页处理超时")
-                        result = ocr_image_bytes_hard_timeout(image_bytes, remaining)
-                    if result.text.strip():
-                        text = _normalise_text(result.text)
-                        ocr_confidence = round(result.confidence, 3)
-                        ocr_scores.append(result.confidence)
-                        ocr_page_count += 1
-                        ocr_applied = True
-                    else:
-                        warnings.append(f"第 {index} 页 OCR 未识别出文字")
-                except OcrTimeoutError as exc:
-                    raise DocumentParseError(str(exc)) from exc
-                except OcrError as exc:
-                    warnings.append(f"第 {index} 页 OCR 失败：{exc}")
+                ocr_page_numbers.append(index)
             pages.append(
                 {
                     "page": index,
                     "text": text,
-                    "ocr_applied": ocr_applied,
-                    "ocr_confidence": ocr_confidence,
-                    "low_confidence": bool(
-                        ocr_confidence is not None and ocr_confidence < 0.72
-                    ),
+                    "ocr_applied": False,
+                    "ocr_confidence": None,
+                    "low_confidence": False,
+                    "_needs_ocr": len(text) < min_chars and ocr_enabled,
                 }
             )
     finally:
         document.close()
+
+    if len(ocr_page_numbers) > max_ocr_pages:
+        raise DocumentParseError(
+            f"需 OCR 的页数超过安全上限（{max_ocr_pages} 页）"
+        )
+
+    ocr_scores: list[float] = []
+    ocr_page_count = 0
+    if ocr_page_numbers:
+        if deadline is None:
+            ocr_budget = ocr_timeout_seconds
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise OcrTimeoutError("OCR 文档处理超时")
+            ocr_budget = min(remaining, ocr_timeout_seconds)
+        with tempfile.TemporaryDirectory(prefix="contract-ocr-batch-") as temp_dir:
+            output_path = Path(temp_dir) / "ocr-results.json"
+            try:
+                results = ocr_pdf_pages(
+                    path,
+                    ocr_page_numbers,
+                    output_path,
+                    ocr_budget,
+                    document_id=document_id,
+                )
+            except OcrTimeoutError as exc:
+                raise DocumentParseError(str(exc)) from exc
+            except OcrError as exc:
+                raise DocumentParseError(f"OCR worker 失败：{exc}") from exc
+        for page_no in ocr_page_numbers:
+            result = results.get(page_no)
+            page_record = pages[page_no - 1]
+            if result is None:
+                warnings.append(f"第 {page_no} 页缺少 OCR 结果")
+            elif result.error:
+                warnings.append(f"第 {page_no} 页 OCR 失败：{result.error}")
+            elif not result.text.strip():
+                warnings.append(f"第 {page_no} 页 OCR 未识别出文字")
+            else:
+                page_record["text"] = _normalise_text(result.text)
+                page_record["ocr_applied"] = True
+                page_record["ocr_confidence"] = round(result.confidence, 3)
+                page_record["low_confidence"] = result.confidence < 0.72
+                ocr_scores.append(result.confidence)
+                ocr_page_count += 1
+
+    for page_record in pages:
+        page_record.pop("_needs_ocr", None)
 
     if not pages or not any(page["text"] for page in pages):
         raise DocumentParseError("PDF 未包含可提取文字，OCR 也未识别出合同内容")
@@ -342,11 +351,15 @@ def parse_document(
     max_ocr_pages: int = 100,
     max_docx_uncompressed_mb: int = 100,
     max_docx_members: int = 2000,
+    ocr_timeout_seconds: float = 180.0,
+    ocr_worker_concurrency: int = 1,
     deadline: float | None = None,
+    document_id: str | None = None,
 ) -> ParsedDocument:
     suffix = path.suffix.lower() or Path(filename).suffix.lower()
     if suffix not in {".pdf", ".docx"}:
         raise DocumentParseError("仅支持 PDF 与 DOCX 文件")
+    configure_ocr_concurrency(ocr_worker_concurrency)
 
     if suffix == ".pdf":
         pages, full_text, ocr_confidence, ocr_page_count, warnings = _extract_pdf(
@@ -355,7 +368,9 @@ def parse_document(
             min_chars=ocr_min_chars,
             max_pages=max_document_pages,
             max_ocr_pages=max_ocr_pages,
+            ocr_timeout_seconds=ocr_timeout_seconds,
             deadline=deadline,
+            document_id=document_id,
         )
         if ocr_page_count == len(pages):
             parse_mode = "PDF_OCR"
@@ -413,12 +428,3 @@ def parse_plain_text(text: str, filename: str = "evaluation.txt") -> ParsedDocum
         clauses=clauses,
         warnings=[],
     )
-
-
-def estimated_pages(text: str) -> int:
-    return max(1, math.ceil(len(text) / 2200))
-
-
-def excerpt(text: str, limit: int = 160) -> str:
-    text = re.sub(r"\s+", " ", text).strip()
-    return text if len(text) <= limit else f"{text[: limit - 1]}…"

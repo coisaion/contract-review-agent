@@ -14,11 +14,20 @@ def utc_now() -> datetime:
 
 class User(Base):
     __tablename__ = "users"
+    __table_args__ = (
+        UniqueConstraint(
+            "sso_provider",
+            "sso_subject",
+            name="uq_user_sso_identity",
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
     name: Mapped[str] = mapped_column(String(80), nullable=False)
     email: Mapped[str | None] = mapped_column(String(180), unique=True, index=True)
     password_hash: Mapped[str | None] = mapped_column(String(255))
+    sso_provider: Mapped[str | None] = mapped_column(String(32), index=True)
+    sso_subject: Mapped[str | None] = mapped_column(String(255), index=True)
     role: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     title: Mapped[str] = mapped_column(String(80), nullable=False)
     initials: Mapped[str] = mapped_column(String(8), nullable=False)
@@ -33,12 +42,23 @@ class User(Base):
     )
 
 
+class LoginFailure(Base):
+    __tablename__ = "login_failures"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    limiter_key: Mapped[str] = mapped_column(String(260), nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, index=True
+    )
+
+
 class AuthSession(Base):
     __tablename__ = "auth_sessions"
 
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
     token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    csrf_hash: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
@@ -47,6 +67,50 @@ class AuthSession(Base):
     ip_address: Mapped[str | None] = mapped_column(String(64))
 
     user: Mapped[User] = relationship(back_populates="sessions")
+
+
+class AuthFlow(Base):
+    __tablename__ = "auth_flows"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    state_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class PasswordResetToken(Base):
+    __tablename__ = "password_reset_tokens"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+    user: Mapped[User] = relationship()
+
+
+class ApprovalTemplate(Base):
+    __tablename__ = "approval_templates"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    contract_type: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    priority: Mapped[int] = mapped_column(Integer, nullable=False, default=100)
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
+    conditions: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    steps: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    created_by: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+    creator: Mapped[User] = relationship()
 
 
 class Rule(Base):
@@ -123,13 +187,17 @@ class Contract(Base):
     title: Mapped[str] = mapped_column(String(240), nullable=False)
     contract_type: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
     counterparty: Mapped[str | None] = mapped_column(String(200))
-    amount: Mapped[float | None] = mapped_column(Float)
+    amount: Mapped[float | None] = mapped_column(Float, index=True)
     currency: Mapped[str | None] = mapped_column(String(12))
+    search_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
     status: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     risk_level: Mapped[str] = mapped_column(String(16), nullable=False, default="CLEAR")
     owner_id: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
     legal_owner_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
     assigned_legal_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
+    approval_template_id: Mapped[str | None] = mapped_column(
+        ForeignKey("approval_templates.id")
+    )
     due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     current_approval_step_id: Mapped[str | None] = mapped_column(String(40))
     approval_round: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -138,14 +206,17 @@ class Contract(Base):
     )
     latest_version_no: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     page_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, index=True
+    )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now, index=True
     )
 
     owner: Mapped[User] = relationship(foreign_keys=[owner_id])
     legal_owner: Mapped[User | None] = relationship(foreign_keys=[legal_owner_id])
     assigned_legal: Mapped[User | None] = relationship(foreign_keys=[assigned_legal_id])
+    approval_template: Mapped[ApprovalTemplate | None] = relationship()
     versions: Mapped[list["ContractVersion"]] = relationship(
         back_populates="contract",
         cascade="all, delete-orphan",
@@ -308,6 +379,10 @@ class ApprovalStep(Base):
     step_no: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     role_required: Mapped[str] = mapped_column(String(32), nullable=False)
     assignee_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
+    delegated_from_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
+    escalated_from_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
+    escalation_user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
+    escalation_after_hours: Mapped[float | None] = mapped_column(Float)
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="PENDING", index=True)
     due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -315,10 +390,14 @@ class ApprovalStep(Base):
     decision: Mapped[str | None] = mapped_column(String(24))
     comment: Mapped[str | None] = mapped_column(Text)
     reminded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    escalated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
     contract: Mapped[Contract] = relationship(back_populates="approval_steps")
-    assignee: Mapped[User | None] = relationship()
+    assignee: Mapped[User | None] = relationship(foreign_keys=[assignee_id])
+    delegated_from: Mapped[User | None] = relationship(foreign_keys=[delegated_from_id])
+    escalated_from: Mapped[User | None] = relationship(foreign_keys=[escalated_from_id])
+    escalation_user: Mapped[User | None] = relationship(foreign_keys=[escalation_user_id])
 
 
 class Notification(Base):

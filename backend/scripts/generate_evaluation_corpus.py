@@ -5,7 +5,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-OUTPUT = ROOT / "evaluation" / "pilot-redacted-60.json"
+OUTPUT = ROOT / "evaluation" / "pilot-redacted-200.json"
 
 
 NDA_RISK = """
@@ -146,7 +146,7 @@ TEMPLATES = {
 def build_cases() -> list[dict]:
     cases: list[dict] = []
     for contract_type, (risky, clean) in TEMPLATES.items():
-        for index in range(1, 21):
+        for index in range(1, 68):
             is_risky = index % 2 == 1
             template = risky if is_risky else clean
             party_a = f"启明样例科技{index:02d}有限公司"
@@ -175,9 +175,9 @@ def build_cases() -> list[dict]:
 
 def main() -> None:
     payload = {
-        "name": "contract-review-pilot-redacted-60",
+        "name": "contract-review-pilot-redacted-200",
         "description": (
-            "60 anonymized evaluation cases for NDA, procurement and service contracts. "
+            "201 anonymized evaluation cases for NDA, procurement and service contracts. "
             "Organizations and identifiers are synthetic; no client data is included."
         ),
         "cases": build_cases(),

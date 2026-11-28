@@ -7,9 +7,11 @@ import {
   ClipboardCheck,
   Clock3,
   Github,
+  GitBranch,
   History,
   KeyRound,
   LayoutDashboard,
+  Laptop,
   LogOut,
   Menu,
   Moon,
@@ -19,6 +21,7 @@ import {
   X,
 } from "lucide-react";
 import { formatRelative, ROLE_LABELS } from "../lib/format";
+import { ROLE_ADMIN, ROLE_LEGAL_LEAD } from "../lib/roles";
 import { Avatar } from "./UI";
 
 const MAIN_ITEMS = [
@@ -28,13 +31,14 @@ const MAIN_ITEMS = [
 
 function navItemsFor(user) {
   const items = [...MAIN_ITEMS];
-  if (user?.role === "admin") {
+  if (user?.role === ROLE_ADMIN) {
     items.push(
       { id: "rules", label: "规则配置", icon: Settings2 },
+      { id: "approval-templates", label: "审批流程", icon: GitBranch },
       { id: "audit", label: "审计日志", icon: History },
       { id: "evaluation", label: "离线评测", icon: Activity },
     );
-  } else if (user?.role === "legal_lead") {
+  } else if (user?.role === ROLE_LEGAL_LEAD) {
     items.push({ id: "audit", label: "审计日志", icon: History });
   }
   return items;
@@ -59,6 +63,7 @@ export function TopBar({
   onToggleMenu,
   onLogout,
   onChangePassword,
+  onOpenSessions,
   onNotificationRead,
   onMarkAllNotificationsRead,
   onOpenContract,
@@ -99,6 +104,7 @@ export function TopBar({
             currentUser={currentUser}
             onLogout={onLogout}
             onChangePassword={onChangePassword}
+            onOpenSessions={onOpenSessions}
           />
           <button type="button" className="mineru-mobile-menu" onClick={onToggleMenu} aria-label="打开导航">
             <Menu size={19} />
@@ -147,6 +153,20 @@ export function Sidebar({
   mobileOpen,
   onClose,
 }) {
+  useEffect(() => {
+    if (!mobileOpen) return undefined;
+    const previousOverflow = document.body.style.overflow;
+    const handleKeyDown = (event) => {
+      if (event.key === "Escape") onClose();
+    };
+    document.body.style.overflow = "hidden";
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [mobileOpen, onClose]);
+
   if (!mobileOpen) return null;
   const navItems = navItemsFor(currentUser);
   return (
@@ -190,7 +210,7 @@ export function Sidebar({
   );
 }
 
-function AccountMenu({ currentUser, onLogout, onChangePassword }) {
+function AccountMenu({ currentUser, onLogout, onChangePassword, onOpenSessions }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef(null);
 
@@ -199,8 +219,15 @@ function AccountMenu({ currentUser, onLogout, onChangePassword }) {
     const close = (event) => {
       if (!rootRef.current?.contains(event.target)) setOpen(false);
     };
+    const handleKeyDown = (event) => {
+      if (event.key === "Escape") setOpen(false);
+    };
     document.addEventListener("mousedown", close);
-    return () => document.removeEventListener("mousedown", close);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", close);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
   }, [open]);
 
   return (
@@ -211,6 +238,7 @@ function AccountMenu({ currentUser, onLogout, onChangePassword }) {
         onClick={() => setOpen((value) => !value)}
         aria-label={`账户 ${currentUser?.name || ""}`}
         aria-expanded={open}
+        aria-haspopup="menu"
       >
         <Avatar user={currentUser} size="sm" />
         <span>
@@ -220,7 +248,7 @@ function AccountMenu({ currentUser, onLogout, onChangePassword }) {
         <ChevronDown size={14} />
       </button>
       {open && (
-        <div className="mineru-account-menu">
+        <div className="mineru-account-menu" role="menu">
           <header>
             <Avatar user={currentUser} />
             <div>
@@ -230,6 +258,9 @@ function AccountMenu({ currentUser, onLogout, onChangePassword }) {
           </header>
           <button type="button" onClick={() => { setOpen(false); onChangePassword(); }}>
             <KeyRound size={16} /><span>修改密码</span>
+          </button>
+          <button type="button" onClick={() => { setOpen(false); onOpenSessions(); }}>
+            <Laptop size={16} /><span>登录设备</span>
           </button>
           <button type="button" className="danger" onClick={onLogout}>
             <LogOut size={16} /><span>退出登录</span>
@@ -255,8 +286,15 @@ function NotificationMenu({
     const close = (event) => {
       if (!rootRef.current?.contains(event.target)) setOpen(false);
     };
+    const handleKeyDown = (event) => {
+      if (event.key === "Escape") setOpen(false);
+    };
     document.addEventListener("mousedown", close);
-    return () => document.removeEventListener("mousedown", close);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", close);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
   }, [open]);
 
   return (
@@ -266,6 +304,7 @@ function NotificationMenu({
         className={`mineru-notification-trigger ${open ? "open" : ""}`}
         onClick={() => setOpen((value) => !value)}
         aria-label={`通知，${unreadCount} 条未读`}
+        aria-expanded={open}
       >
         <Bell size={18} />
         {unreadCount > 0 && <span>{unreadCount > 99 ? "99+" : unreadCount}</span>}

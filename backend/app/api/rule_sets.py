@@ -4,6 +4,7 @@ from fastapi import APIRouter, Body, HTTPException
 
 from app.api.deps import CurrentUser, DbSession
 from app.auth.permissions import can_manage_rules
+from app.constants import LEAD_ROLES, ROLE_LEGAL
 from app.schemas import (
     RuleSetDraftCreate,
     RuleSetPublishRequest,
@@ -17,7 +18,7 @@ router = APIRouter(prefix="/rule-sets", tags=["rule-sets"])
 
 @router.get("")
 def list_rule_sets(db: DbSession, actor: CurrentUser) -> list[dict]:
-    if actor.role not in {"admin", "legal_lead", "legal"}:
+    if actor.role not in {*LEAD_ROLES, ROLE_LEGAL}:
         raise HTTPException(status_code=403, detail="无权查看规则集")
     return RuleSetService(db).list_rule_sets()
 

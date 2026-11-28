@@ -1,0 +1,55 @@
+groups:
+  - name: contract-review
+    rules:
+      - alert: ContractTaskFailures
+        expr: |
+          sum(rate(contract_review_tasks_total{status="failed"}[10m]))
+          /
+          clamp_min(sum(rate(contract_review_tasks_total[10m])), 0.001)
+          > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "合同处理任务失败率超过 10%"
+          description: "持续检查 OCR、解析、规则执行和数据库异常。"
+
+      - alert: ContractOcrTimeouts
+        expr: increase(contract_review_ocr_timeout_total[10m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OCR worker 在最近 10 分钟内发生超时"
+          description: "检查扫描件大小、OCR 并发和单文档时限。"
+
+      - alert: ContractQueueBacklog
+        expr: max(contract_review_queue_length) > 20
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "合同处理队列积压"
+          description: "处理队列持续超过 20，检查 worker 数量与队列延迟。"
+
+      - alert: PendingApprovalsBacklog
+        expr: contract_review_approvals_pending > 50
+        for: 30m
+        labels:
+          severity: info
+        annotations:
+          summary: "待人工审批步骤超过 50"
+          description: "检查法务排班、审批模板和升级策略。"
+
+      - alert: ContractApiHighErrorRate
+        expr: |
+          sum(rate(contract_review_http_requests_total{status=~"5.."}[5m]))
+          /
+          clamp_min(sum(rate(contract_review_http_requests_total[5m])), 0.001)
+          > 0.05
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "合同审阅 API 5xx 比例超过 5%"
+          description: "检查 API 日志、数据库连接和异步任务异常。"

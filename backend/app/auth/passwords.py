@@ -4,11 +4,19 @@ import base64
 import hashlib
 import hmac
 import secrets
+import re
 
 
 SCRYPT_N = 2**14
 SCRYPT_R = 8
 SCRYPT_P = 1
+COMMON_PASSWORDS = {
+    "password",
+    "password123",
+    "123456789012",
+    "qwerty123456",
+    "admin123456",
+}
 
 
 def hash_password(password: str) -> str:
@@ -52,3 +60,25 @@ def verify_password(password: str, encoded: str | None) -> bool:
     except (ValueError, TypeError):
         return False
     return hmac.compare_digest(actual, expected)
+
+
+def validate_password_strength(password: str, *, email: str | None = None, name: str | None = None) -> None:
+    if len(password) < 12:
+        raise ValueError("密码至少需要 12 个字符")
+    if password.lower() in COMMON_PASSWORDS:
+        raise ValueError("密码过于常见")
+    if not re.search(r"[A-Z]", password):
+        raise ValueError("密码必须包含大写字母")
+    if not re.search(r"[a-z]", password):
+        raise ValueError("密码必须包含小写字母")
+    if not re.search(r"\d", password):
+        raise ValueError("密码必须包含数字")
+    if not re.search(r"[^A-Za-z0-9]", password):
+        raise ValueError("密码必须包含特殊字符")
+    lowered = password.lower()
+    if email:
+        local = email.split("@", 1)[0].lower()
+        if local and local in lowered:
+            raise ValueError("密码不能包含邮箱前缀")
+    if name and len(name.strip()) >= 2 and name.strip().lower() in lowered:
+        raise ValueError("密码不能包含姓名")

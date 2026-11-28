@@ -9,7 +9,8 @@ from sqlalchemy.orm import Session
 from app.application.contract_service import ContractService
 from app.auth.passwords import hash_password
 from app.config import Settings
-from app.models import Contract, Rule, User
+from app.constants import ROLE_ADMIN
+from app.models import ApprovalTemplate, Contract, Rule, User
 from app.rules.defaults import DEFAULT_RULES
 
 
@@ -67,11 +68,16 @@ USERS = [
 ]
 
 
-def seed_reference_data(db: Session) -> None:
-    for item in USERS:
-        values = {key: value for key, value in item.items() if key != "password"}
-        existing = db.get(User, item["id"])
-        if existing is None:
+def seed_reference_data(
+    db: Session,
+    *,
+    include_demo_users: bool = True,
+) -> None:
+    if include_demo_users:
+        for item in USERS:
+            if db.get(User, item["id"]) is not None:
+                continue
+            values = {key: value for key, value in item.items() if key != "password"}
             db.add(
                 User(
                     **values,
@@ -79,11 +85,6 @@ def seed_reference_data(db: Session) -> None:
                     is_active=True,
                 )
             )
-        else:
-            existing.email = existing.email or values["email"]
-            if not existing.password_hash:
-                existing.password_hash = hash_password(item["password"])
-            existing.is_active = True
 
     existing_codes = set(db.scalars(select(Rule.code)))
     for index, item in enumerate(DEFAULT_RULES):
@@ -105,7 +106,96 @@ def seed_reference_data(db: Session) -> None:
                 sort_order=item["sort_order"] or index,
             )
         )
+    db.flush()
+    admin = db.get(User, "user-admin")
+    if admin is None:
+        admin = db.scalar(
+            select(User)
+            .where(User.role == ROLE_ADMIN, User.is_active.is_(True))
+            .order_by(User.created_at)
+            .limit(1)
+        )
+    if admin is not None:
+        seed_approval_templates(db, created_by=admin)
     db.commit()
+
+
+def seed_approval_templates(db: Session, *, created_by: User) -> None:
+    templates = [
+        {
+            "id": "tpl_nda_high_risk",
+            "name": "NDA 高风险审批",
+            "contract_type": "NDA",
+            "priority": 10,
+            "conditions": {"risk_levels": ["HIGH"]},
+            "steps": [{"role": "legal"}, {"role": "legal_lead"}],
+        },
+        {
+            "id": "tpl_nda_standard",
+            "name": "NDA 标准审批",
+            "contract_type": "NDA",
+            "priority": 100,
+            "conditions": {},
+            "steps": [{"role": "legal"}],
+        },
+        {
+            "id": "tpl_proc_high_amount",
+            "name": "采购合同高金额审批",
+            "contract_type": "PROCUREMENT",
+            "priority": 10,
+            "conditions": {"amount_gte": 500000},
+            "steps": [{"role": "legal"}, {"role": "finance"}, {"role": "legal_lead"}],
+        },
+        {
+            "id": "tpl_proc_high_risk",
+            "name": "采购合同高风险审批",
+            "contract_type": "PROCUREMENT",
+            "priority": 20,
+            "conditions": {"risk_levels": ["HIGH"]},
+            "steps": [{"role": "legal"}, {"role": "legal_lead"}],
+        },
+        {
+            "id": "tpl_proc_standard",
+            "name": "采购合同标准审批",
+            "contract_type": "PROCUREMENT",
+            "priority": 100,
+            "conditions": {},
+            "steps": [{"role": "legal"}],
+        },
+        {
+            "id": "tpl_service_high_amount",
+            "name": "服务合同高金额审批",
+            "contract_type": "SERVICE",
+            "priority": 10,
+            "conditions": {"amount_gte": 500000},
+            "steps": [{"role": "legal"}, {"role": "finance"}, {"role": "legal_lead"}],
+        },
+        {
+            "id": "tpl_service_high_risk",
+            "name": "服务合同高风险审批",
+            "contract_type": "SERVICE",
+            "priority": 20,
+            "conditions": {"risk_levels": ["HIGH"]},
+            "steps": [{"role": "legal"}, {"role": "legal_lead"}],
+        },
+        {
+            "id": "tpl_service_standard",
+            "name": "服务合同标准审批",
+            "contract_type": "SERVICE",
+            "priority": 100,
+            "conditions": {},
+            "steps": [{"role": "legal"}],
+        },
+    ]
+    for item in templates:
+        if db.get(ApprovalTemplate, item["id"]) is None:
+            db.add(
+                ApprovalTemplate(
+                    **item,
+                    active=True,
+                    created_by=created_by.id,
+                )
+            )
 
 
 def _docx_bytes(text: str) -> bytes:
@@ -190,6 +280,49 @@ SERVICE_TEXT = """
 """.strip()
 
 
+def _ingest_contract(
+    service: ContractService,
+    *,
+    actor: User,
+    text: str,
+    filename: str,
+    title: str,
+    contract_type_hint: str,
+) -> Contract:
+    contract, job = service.create_upload(
+        actor=actor,
+        content=_docx_bytes(text),
+        filename=filename,
+        mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        title=title,
+        contract_type_hint=contract_type_hint,
+    )
+    service.process_job(job.id)
+    return service.get_contract(contract.id)
+
+
+def _ingest_revision(
+    service: ContractService,
+    *,
+    actor: User,
+    contract_id: str,
+    text: str,
+    filename: str,
+    contract_type_hint: str,
+) -> Contract:
+    contract, job = service.create_version_upload(
+        contract_id=contract_id,
+        actor=actor,
+        content=_docx_bytes(text),
+        filename=filename,
+        mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        title=None,
+        contract_type_hint=contract_type_hint,
+    )
+    service.process_job(job.id)
+    return service.get_contract(contract.id)
+
+
 def seed_demo_contracts(db: Session, settings: Settings) -> None:
     if db.scalar(select(Contract.id).limit(1)) is not None:
         return
@@ -199,21 +332,20 @@ def seed_demo_contracts(db: Session, settings: Settings) -> None:
         return
 
     service = ContractService(db, settings)
-    nda = service.create_contract(
+    nda = _ingest_contract(
+        service,
         actor=submitter,
-        content=_docx_bytes(NDA_V1),
+        text=NDA_V1,
         filename="企业数据治理项目保密协议-v1.docx",
-        mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         title="企业数据治理项目保密协议",
         contract_type_hint="NDA",
     )
-    nda = service.add_version(
-        contract_id=nda.id,
+    nda = _ingest_revision(
+        service,
         actor=submitter,
-        content=_docx_bytes(NDA_V2),
+        contract_id=nda.id,
+        text=NDA_V2,
         filename="企业数据治理项目保密协议-v2.docx",
-        mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        title=None,
         contract_type_hint="NDA",
     )
     nda = service.submit_for_review(
@@ -228,11 +360,11 @@ def seed_demo_contracts(db: Session, settings: Settings) -> None:
         "责任上限条款仍未明确，且保密期限的起算方式需要补充。请修订后重新提交。",
     )
 
-    procurement = service.create_contract(
+    procurement = _ingest_contract(
+        service,
         actor=submitter,
-        content=_docx_bytes(PROCUREMENT_TEXT),
+        text=PROCUREMENT_TEXT,
         filename="精密传感器组件采购合同.docx",
-        mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         title="精密传感器组件采购合同",
         contract_type_hint="PROCUREMENT",
     )
@@ -242,11 +374,11 @@ def seed_demo_contracts(db: Session, settings: Settings) -> None:
         "供应商已确认交付计划，请法务优先审阅责任与续约条款。",
     )
 
-    service_contract = service.create_contract(
+    service_contract = _ingest_contract(
+        service,
         actor=submitter,
-        content=_docx_bytes(SERVICE_TEXT),
+        text=SERVICE_TEXT,
         filename="企业数据平台运维服务合同.docx",
-        mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         title="企业数据平台运维服务合同",
         contract_type_hint="SERVICE",
     )

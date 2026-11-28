@@ -26,6 +26,19 @@ def user_dict(user: User) -> dict:
         "title": user.title,
         "initials": user.initials,
         "color": user.color,
+        "is_active": user.is_active,
+    }
+
+
+def user_directory_dict(user: User) -> dict:
+    return {
+        "id": user.id,
+        "name": user.name,
+        "role": user.role,
+        "title": user.title,
+        "initials": user.initials,
+        "color": user.color,
+        "is_active": user.is_active,
     }
 
 
@@ -139,6 +152,16 @@ def approval_step_dict(step: ApprovalStep) -> dict:
         "step_no": step.step_no,
         "role_required": step.role_required,
         "assignee": user_dict(step.assignee) if step.assignee else None,
+        "delegated_from": (
+            user_dict(step.delegated_from) if step.delegated_from else None
+        ),
+        "escalated_from": (
+            user_dict(step.escalated_from) if step.escalated_from else None
+        ),
+        "escalation_user": (
+            user_dict(step.escalation_user) if step.escalation_user else None
+        ),
+        "escalation_after_hours": step.escalation_after_hours,
         "status": step.status,
         "due_at": iso(step.due_at),
         "started_at": iso(step.started_at),
@@ -146,6 +169,7 @@ def approval_step_dict(step: ApprovalStep) -> dict:
         "decision": step.decision,
         "comment": step.comment,
         "reminded_at": iso(step.reminded_at),
+        "escalated_at": iso(step.escalated_at),
     }
 
 
@@ -211,6 +235,10 @@ def contract_summary(contract: Contract) -> dict:
         "assigned_legal": user_dict(contract.assigned_legal) if contract.assigned_legal else None,
         "due_at": iso(contract.due_at),
         "approval_round": contract.approval_round,
+        "approval_template_id": contract.approval_template_id,
+        "approval_template_name": (
+            contract.approval_template.name if contract.approval_template else None
+        ),
         "current_approval_step_id": contract.current_approval_step_id,
         "current_step_role": current_step.role_required if current_step else None,
         "current_step_assignee": (

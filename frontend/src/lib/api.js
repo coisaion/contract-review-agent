@@ -1,4 +1,5 @@
 const API_ROOT = "/api";
+const CSRF_COOKIE = "contract_review_csrf";
 
 class ApiError extends Error {
   constructor(message, status) {
@@ -8,7 +9,20 @@ class ApiError extends Error {
   }
 }
 
-async function request(path, { method = "GET", body, formData } = {}) {
+function csrfToken() {
+  const entry = document.cookie
+    .split(";")
+    .map((item) => item.trim())
+    .find((item) => item.startsWith(`${CSRF_COOKIE}=`));
+  return entry ? decodeURIComponent(entry.slice(CSRF_COOKIE.length + 1)) : "";
+}
+
+function notifyUnauthorized(path) {
+  if (path === "/auth/login" || typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent("contract-review:unauthorized"));
+}
+
+async function fetchWithCsrf(path, { method = "GET", body, formData } = {}) {
   const headers = {};
   let payload = body;
   if (body && !(body instanceof FormData)) {
@@ -16,13 +30,36 @@ async function request(path, { method = "GET", body, formData } = {}) {
     payload = JSON.stringify(body);
   }
   if (formData) payload = formData;
-  const response = await fetch(`${API_ROOT}${path}`, {
+  const mutating = !["GET", "HEAD", "OPTIONS"].includes(method);
+  if (mutating && csrfToken()) headers["X-CSRF-Token"] = csrfToken();
+  let response = await fetch(`${API_ROOT}${path}`, {
     method,
     headers,
     credentials: "same-origin",
     body: payload,
   });
+  if (response.status === 403 && mutating) {
+    const refresh = await fetch(`${API_ROOT}/auth/csrf`, {
+      credentials: "same-origin",
+    });
+    if (refresh.ok) {
+      const data = await refresh.json();
+      headers["X-CSRF-Token"] = data.csrf_token;
+      response = await fetch(`${API_ROOT}${path}`, {
+        method,
+        headers,
+        credentials: "same-origin",
+        body: payload,
+      });
+    }
+  }
+  return response;
+}
+
+async function request(path, options) {
+  const response = await fetchWithCsrf(path, options);
   if (!response.ok) {
+    if (response.status === 401) notifyUnauthorized(path);
     let detail = `请求失败 (${response.status})`;
     try {
       const data = await response.json();
@@ -43,6 +80,7 @@ async function download(path, fallbackName) {
     credentials: "same-origin",
   });
   if (!response.ok) {
+    if (response.status === 401) notifyUnauthorized(path);
     let detail = `导出失败 (${response.status})`;
     try {
       const data = await response.json();
@@ -72,6 +110,19 @@ export const api = {
   me: () => request("/auth/me"),
   login: (email, password) =>
     request("/auth/login", { method: "POST", body: { email, password } }),
+  forgotPassword: (email) =>
+    request("/auth/password/forgot", { method: "POST", body: { email } }),
+  resetPassword: (token, newPassword) =>
+    request("/auth/password/reset", {
+      method: "POST",
+      body: { token, new_password: newPassword },
+    }),
+  ssoStatus: () => request("/auth/sso/status"),
+  sessions: () => request("/auth/sessions"),
+  revokeSession: (id) =>
+    request(`/auth/sessions/${id}/revoke`, { method: "POST" }),
+  revokeOtherSessions: () =>
+    request("/auth/sessions/revoke-others", { method: "POST" }),
   logout: () => request("/auth/logout", { method: "POST" }),
   changePassword: (currentPassword, newPassword) =>
     request("/auth/change-password", {
@@ -79,10 +130,32 @@ export const api = {
       body: { current_password: currentPassword, new_password: newPassword },
     }),
   users: () => request("/users"),
-  contracts: () => request("/contracts"),
+  systemConfig: () => request("/system/config"),
+  contractSummary: () => request("/contracts/summary"),
+  searchContracts: (params = {}) => {
+    const query = new URLSearchParams();
+    Object.entries(params).forEach(([key, value]) => {
+      if (value !== "" && value !== null && value !== undefined) {
+        query.set(key, value);
+      }
+    });
+    return request(`/contracts/search?${query.toString()}`);
+  },
   contract: (id) => request(`/contracts/${id}`),
-  rules: () => request("/rules"),
   ruleSets: () => request("/rule-sets"),
+  approvalTemplates: () => request("/admin/approval-templates"),
+  createApprovalTemplate: (payload) =>
+    request("/admin/approval-templates", { method: "POST", body: payload }),
+  previewApprovalTemplate: (payload) =>
+    request("/admin/approval-templates/preview", {
+      method: "POST",
+      body: payload,
+    }),
+  updateApprovalTemplate: (id, changes) =>
+    request(`/admin/approval-templates/${id}`, {
+      method: "PATCH",
+      body: changes,
+    }),
   audit: () => request("/audit-events?limit=300"),
   notifications: (unreadOnly = false) =>
     request(`/notifications?unread_only=${unreadOnly}&limit=60`),
@@ -129,6 +202,11 @@ export const api = {
       method: "POST",
       body: { message },
     }),
+  transferApproval: (id, stepId, targetUserId, note) =>
+    request(`/contracts/${id}/approval-steps/${stepId}/transfer`, {
+      method: "POST",
+      body: { target_user_id: targetUserId, note },
+    }),
   retryProcessing: (id, jobId) =>
     request(`/contracts/${id}/processing/${jobId}/retry`, { method: "POST" }),
   updateRisk: (contractId, riskId, status, note) =>
@@ -165,7 +243,7 @@ export const api = {
       method: "POST",
       body: { notes },
     }),
-  runEvaluation: (dataset = "pilot-redacted-60.json") =>
+  runEvaluation: (dataset = "pilot-redacted-200.json") =>
     request("/evaluations/run", {
       method: "POST",
       body: { dataset },

@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from app.application.audit import record_audit
+from app.constants import ROLE_ADMIN
 from app.models import (
     Contract,
     ContractVersion,
@@ -63,8 +64,15 @@ def snapshot_to_rule(snapshot: dict) -> SimpleNamespace:
     )
 
 
-def seed_rule_sets(db: Session) -> None:
-    admin = db.get(User, "user-admin")
+def seed_rule_sets(db: Session, *, admin_id: str | None = None) -> None:
+    admin = db.get(User, admin_id or "user-admin")
+    if admin is None:
+        admin = db.scalar(
+            select(User)
+            .where(User.role == ROLE_ADMIN, User.is_active.is_(True))
+            .order_by(User.created_at)
+            .limit(1)
+        )
     if admin is None:
         return
     existing_types = set(db.scalars(select(RuleSet.contract_type)))
